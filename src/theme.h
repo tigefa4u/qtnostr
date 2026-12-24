@@ -20,6 +20,7 @@ class Theme : public QObject {
     Q_PROPERTY(QVariantMap colors READ colors NOTIFY changed)
     Q_PROPERTY(bool light READ light NOTIFY changed)
     Q_PROPERTY(int radius READ radius NOTIFY changed)
+    Q_PROPERTY(QVariantMap tokens READ tokens NOTIFY changed)
 
 public:
     // Tests pass a temp directory, a fake hyprctl, and their own event socket.
@@ -34,12 +35,14 @@ public:
     QVariantMap colors() const;
     bool light() const { return m_light; }
     int radius() const { return m_radius; }
+    QVariantMap tokens() const { return m_tokens; }
 
     struct Palette {
         QHash<QString, QColor> colors;
         bool light = false;
     };
     static Palette readThemeColors(const QString &path);
+    static QVariantMap readShellTokens(const QString &path);
 
 signals:
     void changed();
@@ -51,6 +54,7 @@ private:
 
     QString m_directory;
     QHash<QString, QColor> m_colors;
+    QVariantMap m_tokens;
     bool m_light = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;

@@ -15,10 +15,10 @@ namespace {
 // Without Omarchy: a dark surface and Omarchy's fallback yellow.
 const QHash<QString, QColor> &fallbackColors() {
     static const QHash<QString, QColor> colors{
-        {"accent", QColor("#FFD60A")},  {"background", QColor("#0e0e10")}, {"foreground", QColor("#e6e6e9")},
-        {"selection", QColor("#3a3a40")}, {"muted", QColor("#5c5c66")},    {"red", QColor("#f7768e")},
-        {"green", QColor("#9ece6a")},   {"yellow", QColor("#e0af68")},     {"orange", QColor("#ff9e64")},
-        {"blue", QColor("#7aa2f7")},    {"magenta", QColor("#bb9af7")},    {"cyan", QColor("#7dcfff")},
+        {"accent", QColor("#8cb4fa")},  {"background", QColor("#15181e")}, {"foreground", QColor("#e3e7ee")},
+        {"selection", QColor("#1e2127")}, {"muted", QColor("#9b9fa5")},    {"red", QColor("#8cb4fa")},
+        {"green", QColor("#8cb4fa")},   {"yellow", QColor("#8cb4fa")},     {"orange", QColor("#8cb4fa")},
+        {"blue", QColor("#8cb4fa")},    {"magenta", QColor("#8cb4fa")},    {"cyan", QColor("#8cb4fa")},
     };
     return colors;
 }
@@ -34,6 +34,15 @@ const QList<QStringList> &aliases() {
         {"selection", "selection_background", "color8", "background"}, {"orange", "yellow"},
     };
     return aliases;
+}
+
+bool hexColor(const QString &value) {
+    if (value.size() != 7 || !value.startsWith('#'))
+        return false;
+    for (const QChar c : value.mid(1))
+        if (!c.isDigit() && (c.toLower() < 'a' || c.toLower() > 'f'))
+            return false;
+    return true;
 }
 
 double luminance(const QColor &c) {
@@ -166,6 +175,48 @@ Theme::Palette Theme::readThemeColors(const QString &path) {
     return palette;
 }
 
+// A deliberately bounded TOML reader for Omarchy's flat shell.toml token map:
+// section headers prefix keys, quoted strings end at the next quote, and bare
+// values end at a comment. Sizes and control alphas are read as strings by
+// Theme.js, matching omarchy-task-manager's theme pipeline.
+QVariantMap Theme::readShellTokens(const QString &path) {
+    QVariantMap tokens;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return tokens;
+    QString section;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.isEmpty() || line.startsWith('#'))
+            continue;
+        static const QRegularExpression header(R"(^\[([^\]]+)\]\s*(#.*)?$)");
+        const auto headerMatch = header.match(line);
+        if (headerMatch.hasMatch()) {
+            section = headerMatch.captured(1).trimmed();
+            continue;
+        }
+        const int equals = line.indexOf('=');
+        if (equals < 0)
+            continue;
+        const QString key = line.left(equals).trimmed();
+        if (key.isEmpty())
+            continue;
+        QString value = line.mid(equals + 1).trimmed();
+        if (value.startsWith('"') || value.startsWith('\'')) {
+            const QChar quote = value.at(0);
+            const int end = value.indexOf(quote, 1);
+            value = end > 0 ? value.mid(1, end - 1) : value.mid(1);
+        } else {
+            const int comment = value.indexOf('#');
+            if (comment >= 0)
+                value = value.left(comment);
+            value = value.trimmed();
+        }
+        tokens.insert(section.isEmpty() ? key : section + "." + key, value);
+    }
+    return tokens;
+}
+
 QColor Theme::color(const QString &key) const {
     if (const auto it = m_colors.constFind(key); it != m_colors.constEnd())
         return *it;
@@ -198,16 +249,27 @@ void Theme::reload() {
     while (!QFileInfo::exists(ancestor) && ancestor != "/")
         ancestor = QFileInfo(ancestor).absolutePath();
     QStringList candidates{ancestor, QFileInfo(ancestor).absolutePath(), m_directory,
-                           m_directory + "/theme", m_directory + "/theme/colors.toml"};
+                           m_directory + "/theme", m_directory + "/theme/colors.toml",
+                           m_directory + "/theme/shell.toml"};
     candidates.removeDuplicates();
     for (const auto &path : candidates)
         if (QFileInfo::exists(path))
             m_watcher.addPath(path);
 
-    const Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
+    Palette palette = readThemeColors(m_directory + "/theme/colors.toml");
+    QVariantMap tokens = readShellTokens(m_directory + "/theme/shell.toml");
+    if (!palette.colors.isEmpty()) {
+        const QString popupBackground = tokens.value("popups.background").toString();
+        const QString popupText = tokens.value("popups.text").toString();
+        if (hexColor(popupBackground))
+            palette.colors.insert("background", QColor(popupBackground));
+        if (hexColor(popupText))
+            palette.colors.insert("foreground", QColor(popupText));
+    }
     const bool light = palette.colors.isEmpty() ? false : palette.light;
-    if (palette.colors != m_colors || light != m_light) {
+    if (palette.colors != m_colors || light != m_light || tokens != m_tokens) {
         m_colors = palette.colors;
+        m_tokens = tokens;
         m_light = light;
         emit changed();
     }

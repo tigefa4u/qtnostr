@@ -8,7 +8,6 @@
 #include <QKeySequence>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
-#include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -122,8 +121,6 @@ int main(int argc, char *argv[]) {
     // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName(QStringLiteral("qtnostr"));
     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("qtnostr"), QIcon(QStringLiteral(":/qtnostr.svg"))));
-
-    QQuickStyle::setStyle(QStringLiteral("Material"));
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.

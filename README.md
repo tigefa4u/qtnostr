@@ -12,7 +12,7 @@ Read and write Nostr notes from the keyboard. Qtnostr is a small Omarchy desktop
 - **Follow** authors from the selected note (NIP-02 contact list), and switch between your feed and the public timeline.
 - **Relays**: manage the list in the window; Qtnostr reconnects with backoff and shows each relay's state.
 - **Protocol**: NIP-01 events, kind 0 profiles, kind 1 notes, kind 3 contact lists, NIP-19 `npub`/`nsec`/`note`/`nevent`/`nprofile`, and NIP-20 command results. Signing is BIP-340 Schnorr over secp256k1, implemented in the app so no external crypto library is needed; WebSockets run over Qt Network's `QSslSocket`, so QtWebSockets isn't needed either.
-- **Omarchy**: follows the live theme, light or dark, window rounding, and language, including right-to-left layouts. The window and dialogs are keyboard-first.
+- **Omarchy**: follows the live theme, its `shell.toml` type scale, and language, including right-to-left layouts. The frameless monochrome window has a 2 px accent outline, a draggable header, and a bottom-right resize grip; the window and dialogs are keyboard-first.
 
 ## Build and install
 
@@ -75,4 +75,4 @@ All saves are atomic (`QSaveFile`), and a failed save is reported in the window 
 
 ## License
 
-MIT. Qtnostr is built on the Omarchy app template and Qt's theme watcher by David Heinemeier Hansson.
+MIT. Qtnostr is built on the Omarchy app template and Qt's theme watcher by David Heinemeier Hansson. Its monochrome QML design and theme token pipeline follow [omarchy-task-manager](https://github.com/tcballard/omarchy-task-manager) by tcballard (MIT).

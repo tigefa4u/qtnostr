@@ -11,7 +11,6 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
-#include <QQuickStyle>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QQuickWindow>
@@ -51,6 +50,29 @@ QQuickItem *item(QQuickItem *from, const QString &name) {
             return found;
     }
     return nullptr;
+}
+
+QQuickItem *flickableAncestor(QQuickItem *item) {
+    for (QQuickItem *parent = item->parentItem(); parent; parent = parent->parentItem()) {
+        if (parent->inherits("QQuickFlickable"))
+            return parent;
+    }
+    return nullptr;
+}
+
+// True when the item is inside its Flickable's viewport, not merely somewhere
+// in the window behind a clipped edge.
+bool fullyVisibleInFlickable(QQuickItem *item) {
+    QQuickItem *flick = flickableAncestor(item);
+    if (!flick)
+        return false;
+    auto *content = flick->property("contentItem").value<QQuickItem *>();
+    if (!content)
+        return false;
+    const QPointF topLeft = item->mapToItem(content, QPointF(0, 0));
+    const qreal contentY = flick->property("contentY").toReal();
+    return topLeft.y() >= contentY - 0.5
+           && topLeft.y() + item->height() <= contentY + flick->height() + 0.5;
 }
 
 // A hyprctl that answers with response.json beside it and counts its calls.
@@ -464,8 +486,6 @@ class QtnostrTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
-
     void schnorrMatchesBip340Vectors() {
         using namespace nostr;
         const QString seckeyHex = "0000000000000000000000000000000000000000000000000000000000000003";
@@ -559,7 +579,9 @@ private slots:
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
-        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accent(), QColor("#8cb4fa"));
+        QCOMPARE(theme.background(), QColor("#15181e"));
+        QCOMPARE(theme.foreground(), QColor("#e3e7ee"));
         QCOMPARE(theme.accentForeground(), QColor("black"));
         QVERIFY(!theme.light());
         QCOMPARE(theme.radius(), 0);
@@ -582,6 +604,26 @@ private slots:
         QCOMPARE(theme.foreground(), QColor("#202020"));
         QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
         QVERIFY(theme.light());
+    }
+
+    void themeReadsShellTokensAndPopupOverrides() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml",
+                      "mode = \"dark\"\nbackground = \"#15181e\"\nforeground = \"#e3e7ee\"\naccent = \"#8cb4fa\"\n"));
+        QVERIFY(write(dir.path() + "/theme/shell.toml",
+                      "# type scale\n[font] # base and body\nbase-size = '18'\nbody = 16 # pin body\n"
+                      "[controls] # chrome\nnormal-fill-alpha = 0.06\n"
+                      "[popups] # cards\nbackground = '#101010'\ntext = \"#f0f0f0\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.tokens().value("font.base-size").toString(), QString("18"));
+        QCOMPARE(theme.tokens().value("font.body").toString(), QString("16"));
+        QCOMPARE(theme.tokens().value("controls.normal-fill-alpha").toString(), QString("0.06"));
+        // The design follows task-manager: popup colors override the base pair.
+        QCOMPARE(theme.background(), QColor("#101010"));
+        QCOMPARE(theme.foreground(), QColor("#f0f0f0"));
+        QCOMPARE(theme.accent(), QColor("#8cb4fa"));
     }
 
     void themeAsksHyprlandAgainOnlyWhenItReloads() {
@@ -1134,6 +1176,144 @@ private slots:
         QVERIFY(ok);
         QVERIFY(event.verifyId());
         QVERIFY(event.verifySignature());
+    }
+
+    void windowUsesDerivedPaletteAndThemeTextScale() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        // Only the three base colors: surfaces and secondary text must still
+        // come from the target's derived monochrome palette.
+        QVERIFY(write(dir.path() + "/theme/colors.toml",
+                      "mode = \"dark\"\nbackground = \"#15181e\"\nforeground = \"#e3e7ee\"\naccent = \"#8cb4fa\"\n"));
+        QVERIFY(write(dir.path() + "/theme/shell.toml", "[font]\nbase-size = 20\n"));
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        QVERIFY(backend.generateIdentity());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QCOMPARE(window->property("bg").value<QColor>().name(), QString("#15181e"));
+        QCOMPARE(window->property("panel").value<QColor>().name(), QString("#1e2127"));
+        QCOMPARE(window->property("line").value<QColor>().name(), QString("#32353b"));
+        QVERIFY(qAbs(window->property("layoutScale").toReal() - 20.0 / 12.0) < 0.001);
+
+        auto *status = item(window->contentItem(), "statusText");
+        QVERIFY(status);
+        QCOMPARE(status->property("font").value<QFont>().pixelSize(), 20);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));
+    }
+
+    void windowScrollsFocusedFieldsAndErrorsIntoView() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml",
+                      "mode = \"dark\"\nbackground = \"#15181e\"\nforeground = \"#e3e7ee\"\naccent = \"#8cb4fa\"\n"));
+        // Large enough that dialogs overflow the minimum window.
+        QVERIFY(write(dir.path() + "/theme/shell.toml", "[font]\nbase-size = 28\n"));
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        QVERIFY(backend.generateIdentity());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->resize(760, 540);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        QTRY_COMPARE(window->height(), 540);
+        QTRY_COMPARE(window->width(), 760);
+
+        QTest::keyClick(window, Qt::Key_I);
+        auto *identityDialog = window->findChild<QObject *>("identityDialog");
+        QVERIFY(identityDialog);
+        QTRY_VERIFY(identityDialog->property("opened").toBool());
+        auto *importField = item(window->contentItem(), "importField");
+        QVERIFY(importField);
+        QTRY_VERIFY(fullyVisibleInFlickable(importField));
+
+        backend.importIdentity(QStringLiteral("not a key"));
+        auto *identityError = item(window->contentItem(), "identityError");
+        QVERIFY(identityError);
+        QTRY_VERIFY(identityError->isVisible());
+        auto *flick = flickableAncestor(identityError);
+        QVERIFY(flick);
+        auto *content = flick->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        const qreal importY = importField->mapToItem(content, QPointF(0, 0)).y();
+        // Wait for the label to be laid out below the field, then check that it
+        // is scrolled fully into the viewport rather than clipped below it.
+        QTRY_VERIFY(identityError->mapToItem(content, QPointF(0, 0)).y() > importY);
+        QTRY_VERIFY(fullyVisibleInFlickable(identityError));
+        QVERIFY(window->property("feedWidth").toReal() <= 760 * 0.45 + 1);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!identityDialog->property("visible").toBool());
+
+        // The shortcuts popup has no focusable controls, so it must take focus
+        // itself and scroll from the keyboard when its rows overflow.
+        QTest::keyClick(window, '?');
+        auto *help = window->findChild<QObject *>("help");
+        QVERIFY(help);
+        QTRY_VERIFY(help->property("opened").toBool());
+        auto *helpFlick = item(window->contentItem(), "helpFlick");
+        QVERIFY(helpFlick);
+        QTRY_VERIFY(helpFlick->property("contentHeight").toReal() > helpFlick->height());
+        QCOMPARE(helpFlick->property("contentY").toReal(), 0.0);
+        QTest::keyClick(window, Qt::Key_PageDown);
+        QTRY_VERIFY(helpFlick->property("contentY").toReal() > 0);
+        QTest::keyClick(window, Qt::Key_End);
+        QTRY_VERIFY(helpFlick->property("contentY").toReal() + helpFlick->height()
+                    >= helpFlick->property("contentHeight").toReal() - 0.5);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        // A compose editor taller than the viewport must keep its top and
+        // caret visible when it takes focus, not scroll to its bottom.
+        QTest::keyClick(window, Qt::Key_N);
+        auto *composeDialog = window->findChild<QObject *>("composeDialog");
+        QVERIFY(composeDialog);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        auto *composeField = item(window->contentItem(), "composeField");
+        QVERIFY(composeField);
+        auto *composeFlick = flickableAncestor(composeField);
+        QVERIFY(composeFlick);
+        auto *composeContent = composeFlick->property("contentItem").value<QQuickItem *>();
+        QVERIFY(composeContent);
+        QTRY_VERIFY(composeField->height() > composeFlick->height());
+        QTRY_VERIFY(composeField->mapToItem(composeContent, QPointF(0, 0)).y()
+                    >= composeFlick->property("contentY").toReal() - 0.5);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!composeDialog->property("visible").toBool());
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));
     }
 
     void windowReadsWritesAndAsksBeforeDiscarding() {

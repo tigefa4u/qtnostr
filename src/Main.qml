@@ -1,8 +1,8 @@
 import QtQuick
 import QtQml
 import QtQuick.Controls
-import QtQuick.Controls.Material
 import QtQuick.Layouts
+import "Theme.js" as Theme
 
 ApplicationWindow {
     id: win
@@ -12,12 +12,107 @@ ApplicationWindow {
     minimumHeight: 540
     visible: true
     title: "Qtnostr"
-    color: theme.background
+    flags: Qt.Window | Qt.FramelessWindowHint
+    color: bg
 
-    Material.theme: theme.light ? Material.Light : Material.Dark
-    Material.accent: theme.accent
-    Material.background: theme.background
-    Material.foreground: theme.foreground
+    // Monochrome palette and type scale from omarchy-task-manager: every
+    // surface derives from the theme's background, foreground, and accent.
+    readonly property color bg: theme.background
+    readonly property color fg: theme.foreground
+    readonly property color accentColor: theme.accent
+    readonly property color panel: Qt.tint(bg, Qt.rgba(fg.r, fg.g, fg.b, 0.045))
+    readonly property color line: Qt.tint(bg, Qt.rgba(fg.r, fg.g, fg.b, 0.14))
+    readonly property color muted: Qt.tint(bg, Qt.rgba(fg.r, fg.g, fg.b, 0.65))
+    readonly property color selectedBg: Qt.tint(bg, Qt.rgba(accentColor.r, accentColor.g, accentColor.b, 0.15))
+    property var tokens: theme.tokens ? theme.tokens : ({})
+    property real baseSize: Theme.number(tokens, "font.base-size", 12, 8, 32)
+    property real layoutScale: Math.max(1, fontSize("body", 12) / 12)
+    readonly property real feedWidth: Math.min(Math.round(340 * layoutScale), Math.round(width * 0.45))
+    readonly property int scrollGutter: 12
+    readonly property int dialogPadding: Math.round(24 * layoutScale)
+    readonly property real dialogMaxWidth: Math.max(240, width - 2 * dialogPadding - 40)
+    readonly property real dialogMaxHeight: Math.max(160, height - 2 * dialogPadding - 40)
+    function fontSize(name, fallback) {
+        return Theme.number(tokens, "font." + name, fallback * baseSize / 12, 8, 48)
+    }
+
+    onActiveFocusItemChanged: Qt.callLater(win.ensureFocusVisible)
+
+    // Dialogs live in height-bounded Flickables; keep keyboard focus visible.
+    function scrollIntoView(item) {
+        if (!item)
+            return
+        var flick = item.parent
+        while (flick && !(flick.contentHeight !== undefined && flick.contentY !== undefined
+                          && flick.contentItem !== undefined && flick.height > 0))
+            flick = flick.parent
+        if (!flick)
+            return
+        var y = item.mapToItem(flick.contentItem, 0, 0).y
+        var margin = Math.round(12 * win.layoutScale)
+        var maxY = Math.max(0, flick.contentHeight - flick.height)
+        if (item.height + margin * 2 >= flick.height) {
+            // Taller than the viewport: keep its top and the caret's first line visible.
+            flick.contentY = Math.max(0, Math.min(maxY, y - margin))
+        } else if (y - margin < flick.contentY) {
+            flick.contentY = Math.max(0, Math.min(maxY, y - margin))
+        } else if (y + item.height + margin > flick.contentY + flick.height) {
+            flick.contentY = Math.max(0, Math.min(maxY, y + item.height + margin - flick.height))
+        }
+    }
+    function scrollFlickable(flick, delta) {
+        if (!flick)
+            return
+        var maxY = Math.max(0, flick.contentHeight - flick.height)
+        flick.contentY = Math.max(0, Math.min(maxY, flick.contentY + delta))
+    }
+    function handleScrollKeys(flick, event, arrows) {
+        var step = Math.round(44 * win.layoutScale)
+        var page = Math.max(step * 2, flick.height - step)
+        if (event.key === Qt.Key_PageUp)
+            scrollFlickable(flick, -page)
+        else if (event.key === Qt.Key_PageDown)
+            scrollFlickable(flick, page)
+        else if (arrows && event.key === Qt.Key_Up)
+            scrollFlickable(flick, -step)
+        else if (arrows && event.key === Qt.Key_Down)
+            scrollFlickable(flick, step)
+        else if (arrows && event.key === Qt.Key_Home)
+            scrollFlickable(flick, -flick.contentHeight)
+        else if (arrows && event.key === Qt.Key_End)
+            scrollFlickable(flick, flick.contentHeight)
+        else
+            return
+        event.accepted = true
+    }
+    function ensureFocusVisible() {
+        scrollIntoView(win.activeFocusItem)
+    }
+    function ensureDialogVisible() {
+        ensureFocusVisible()
+        ensureErrorVisible()
+    }
+    function ensureErrorVisible() {
+        if (composeDialog.opened && composeError.visible)
+            scrollIntoView(composeError)
+        if (identityDialog.opened && identityError.visible)
+            scrollIntoView(identityError)
+        if (relaysDialog.opened && relaysError.visible)
+            scrollIntoView(relaysError)
+    }
+
+    palette.window: bg
+    palette.windowText: fg
+    palette.base: panel
+    palette.text: fg
+    palette.button: panel
+    palette.buttonText: fg
+    palette.highlight: accentColor
+    palette.highlightedText: bg
+    palette.mid: line
+    palette.placeholderText: muted
+    font.family: "monospace"
+    font.pixelSize: fontSize("body", 12)
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // 0: feed and selected note, 1: the selected note full screen.
@@ -115,6 +210,10 @@ ApplicationWindow {
                 composeDialog.close()
             }
         }
+        function onErrorChanged() {
+            if (backend.error !== "")
+                Qt.callLater(win.ensureErrorVisible)
+        }
     }
 
     // Right-to-left languages mirror the window; the Translator sets the
@@ -128,37 +227,45 @@ ApplicationWindow {
             anchors.fill: parent
             spacing: 0
 
-            // Header: mode, relays, identity.
+            // Header: brand, mode, relays, identity, close.
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 52
-                color: theme.colors.lighter_background || theme.background
+                Layout.preferredHeight: Math.round(44 * win.layoutScale + 12)
+                color: win.bg
+
+                MouseArea {
+                    anchors.fill: parent
+                    onPressed: win.startSystemMove()
+                }
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 20
-                    anchors.rightMargin: 20
-                    spacing: 14
+                    anchors.leftMargin: Math.round(10 * win.layoutScale)
+                    anchors.rightMargin: Math.round(48 * win.layoutScale)
+                    spacing: Math.round(10 * win.layoutScale)
 
-                    Label {
-                        text: "Qtnostr"
-                        font.pixelSize: 18
+                    PlainLabel {
+                        text: "QTNOSTR"
+                        font.pixelSize: win.fontSize("body", 12)
                         font.bold: true
-                        color: theme.accent
+                        font.letterSpacing: 1
+                        color: win.accentColor
                     }
 
                     Rectangle {
-                        Layout.preferredHeight: 24
+                        Layout.preferredHeight: Math.max(22, Math.round(24 * win.layoutScale))
                         Layout.preferredWidth: modeLabel.implicitWidth + 16
-                        radius: Math.min(4, theme.radius)
-                        color: theme.colors.selection || theme.colors.muted
+                        color: win.selectedBg
+                        border.color: win.line
+                        border.width: 1
 
-                        Label {
+                        PlainLabel {
                             id: modeLabel
                             anchors.centerIn: parent
-                            font.pixelSize: 12
+                            font.pixelSize: win.fontSize("body-small", 11)
+                            font.bold: true
                             text: backend.publicMode || !backend.hasIdentity ? qsTr("Public timeline") : qsTr("Following")
-                            color: theme.foreground
+                            color: win.fg
                         }
                     }
 
@@ -178,11 +285,11 @@ ApplicationWindow {
                                 Layout.preferredWidth: 8
                                 Layout.preferredHeight: 8
                                 radius: 4
-                                color: backend.connectedRelays > 0 ? theme.colors.green : theme.colors.muted
+                                color: backend.connectedRelays > 0 ? win.accentColor : win.muted
                             }
-                            Label {
-                                font.pixelSize: 12
-                                color: theme.colors.muted || theme.foreground
+                            PlainLabel {
+                                font.pixelSize: win.fontSize("body-small", 11)
+                                color: win.muted
                                 text: qsTr("%1/%2 relays").arg(backend.connectedRelays).arg(backend.relayCount)
                             }
                         }
@@ -192,9 +299,9 @@ ApplicationWindow {
                         }
                     }
 
-                    Label {
-                        font.pixelSize: 13
-                        color: backend.hasIdentity ? theme.foreground : (theme.colors.muted || theme.foreground)
+                    PlainLabel {
+                        font.pixelSize: win.fontSize("subtitle", 13)
+                        color: backend.hasIdentity ? win.fg : win.muted
                         text: backend.hasIdentity ? qsTr("You: %1").arg(backend.displayName) : qsTr("No identity")
 
                         MouseArea {
@@ -204,12 +311,24 @@ ApplicationWindow {
                     }
                 }
 
+                ToolButton {
+                    id: closeWindowButton
+                    objectName: "closeWindowButton"
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 40
+                    text: "×"
+                    font.pixelSize: win.fontSize("display", 22)
+                    focusPolicy: Qt.NoFocus
+                    onClicked: win.close()
+                }
+
                 Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     height: 1
-                    color: theme.colors.selection || theme.colors.muted
+                    color: win.line
                 }
             }
 
@@ -217,9 +336,9 @@ ApplicationWindow {
             Rectangle {
                 visible: backend.error !== "" && !win.anyDialog
                 Layout.fillWidth: true
-                Layout.preferredHeight: visible ? 36 : 0
-                color: theme.background
-                border.color: theme.colors.red
+                Layout.preferredHeight: visible ? Math.round(36 * win.layoutScale) : 0
+                color: win.bg
+                border.color: win.accentColor
                 border.width: 1
 
                 RowLayout {
@@ -228,19 +347,18 @@ ApplicationWindow {
                     anchors.rightMargin: 12
                     spacing: 10
 
-                    Label {
+                    PlainLabel {
                         objectName: "errorText"
                         Layout.fillWidth: true
                         elide: Text.ElideRight
                         text: backend.error
-                        color: theme.colors.red
-                        font.pixelSize: 13
+                        color: win.accentColor
+                        font.pixelSize: win.fontSize("subtitle", 13)
                     }
                     ToolButton {
                         objectName: "dismissError"
                         text: "×"
-                        font.pixelSize: 16
-                        Material.roundedScale: theme.radius
+                        font.pixelSize: win.fontSize("heading", 16)
                         focusPolicy: Qt.NoFocus
                         onClicked: backend.clearError()
                     }
@@ -259,68 +377,70 @@ ApplicationWindow {
                         spacing: 0
 
                         Rectangle {
-                            Layout.preferredWidth: 340
+                            Layout.preferredWidth: win.feedWidth
                             Layout.fillHeight: true
-                            color: theme.colors.lighter_background || theme.background
+                            color: win.panel
 
                             ListView {
                                 id: noteList
                                 objectName: "noteList"
                                 anchors.fill: parent
-                                anchors.margins: 8
+                                anchors.margins: Math.round(8 * win.layoutScale)
                                 clip: true
                                 model: backend.notes
                                 currentIndex: backend.selectedIndex
-                                spacing: 2
+                                spacing: 0
 
                                 delegate: Rectangle {
                                     id: noteDelegate
                                     required property int index
                                     required property var modelData
                                     width: ListView.view.width
-                                    height: 92
-                                    radius: Math.min(4, theme.radius)
-                                    color: index === backend.selectedIndex ? (theme.colors.selection || theme.colors.muted) : "transparent"
+                                    height: Math.round(92 * win.layoutScale)
+                                    color: index === backend.selectedIndex ? win.selectedBg
+                                           : noteMouse.containsMouse ? Qt.rgba(win.fg.r, win.fg.g, win.fg.b, 0.04) : "transparent"
 
                                     ColumnLayout {
                                         anchors.fill: parent
-                                        anchors.leftMargin: 12
-                                        anchors.rightMargin: 12
-                                        anchors.topMargin: 10
-                                        anchors.bottomMargin: 10
+                                        anchors.leftMargin: Math.round(12 * win.layoutScale)
+                                        anchors.rightMargin: Math.round(12 * win.layoutScale)
+                                        anchors.topMargin: Math.round(10 * win.layoutScale)
+                                        anchors.bottomMargin: Math.round(10 * win.layoutScale)
                                         spacing: 4
 
                                         RowLayout {
                                             Layout.fillWidth: true
                                             spacing: 8
 
-                                            Label {
+                                            PlainLabel {
                                                 Layout.fillWidth: true
                                                 elide: Text.ElideRight
                                                 text: modelData.author
                                                 font.bold: true
-                                                font.pixelSize: 13
+                                                font.pixelSize: win.fontSize("subtitle", 13)
                                             }
-                                            Label {
+                                            PlainLabel {
                                                 text: win.formatTime(modelData.createdAt, translator.language)
-                                                color: theme.colors.muted || theme.foreground
-                                                font.pixelSize: 11
+                                                color: win.muted
+                                                font.pixelSize: win.fontSize("body-small", 11)
                                             }
                                         }
 
-                                        Label {
+                                        PlainLabel {
                                             Layout.fillWidth: true
                                             text: modelData.content
                                             wrapMode: Text.WordWrap
                                             maximumLineCount: 2
                                             elide: Text.ElideRight
-                                            font.pixelSize: 13
-                                            color: theme.foreground
+                                            font.pixelSize: win.fontSize("subtitle", 13)
+                                            color: win.fg
                                         }
                                     }
 
                                     MouseArea {
+                                        id: noteMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
                                         onClicked: backend.selectIndex(index)
                                         onDoubleClicked: {
                                             backend.selectIndex(index)
@@ -336,21 +456,21 @@ ApplicationWindow {
                                 spacing: 6
                                 visible: backend.noteCount === 0
 
-                                Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     horizontalAlignment: Text.AlignHCenter
                                     text: backend.loading ? qsTr("Loading notes…") : qsTr("No notes yet")
-                                    color: theme.colors.muted || theme.foreground
-                                    font.pixelSize: 15
+                                    color: win.muted
+                                    font.pixelSize: win.fontSize("body", 15)
                                 }
-                                Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     horizontalAlignment: Text.AlignHCenter
                                     wrapMode: Text.WordWrap
                                     visible: !backend.loading
                                     text: qsTr("Press Space to write a note, or browse the public timeline.")
-                                    color: theme.colors.muted || theme.foreground
-                                    font.pixelSize: 12
+                                    color: win.muted
+                                    font.pixelSize: win.fontSize("body", 12)
                                 }
                             }
 
@@ -359,7 +479,7 @@ ApplicationWindow {
                                 anchors.top: parent.top
                                 anchors.bottom: parent.bottom
                                 width: 1
-                                color: theme.colors.selection || theme.colors.muted
+                                color: win.line
                             }
                         }
 
@@ -391,14 +511,14 @@ ApplicationWindow {
                                             Layout.preferredWidth: 48
                                             Layout.preferredHeight: 48
                                             radius: 24
-                                            color: win.selected.own ? theme.accent : (theme.colors.selection || theme.colors.muted)
+                                            color: win.selected.own ? win.selectedBg : win.panel
 
-                                            Label {
+                                            PlainLabel {
                                                 anchors.centerIn: parent
                                                 text: win.selected.initial || "?"
-                                                font.pixelSize: 20
+                                                font.pixelSize: win.fontSize("heading", 20)
                                                 font.bold: true
-                                                color: win.selected.own ? theme.accentForeground : theme.foreground
+                                                color: win.selected.own ? win.accentColor : win.fg
                                             }
                                         }
 
@@ -410,24 +530,24 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 spacing: 10
 
-                                                Label {
+                                                PlainLabel {
                                                     Layout.fillWidth: true
                                                     elide: Text.ElideRight
                                                     text: win.selected.author || ""
-                                                    font.pixelSize: 18
+                                                    font.pixelSize: win.fontSize("heading", 18)
                                                     font.bold: true
                                                 }
-                                                Label {
+                                                PlainLabel {
                                                     text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
-                                                    color: theme.colors.muted || theme.foreground
-                                                    font.pixelSize: 12
+                                                    color: win.muted
+                                                    font.pixelSize: win.fontSize("body", 12)
                                                 }
                                             }
 
-                                            Label {
+                                            PlainLabel {
                                                 text: backend.shortKey(backend.npubFor(win.selected.pubkey || ""))
-                                                color: theme.colors.muted || theme.foreground
-                                                font.pixelSize: 12
+                                                color: win.muted
+                                                font.pixelSize: win.fontSize("body", 12)
 
                                                 MouseArea {
                                                     anchors.fill: parent
@@ -436,75 +556,59 @@ ApplicationWindow {
                                             }
                                         }
 
-                                        Button {
+                                        PanelButton {
                                             id: followButton
                                             objectName: "followButton"
                                             visible: !win.selected.own
                                             text: win.selected.followed ? qsTr("Following") : qsTr("Follow")
                                             highlighted: !win.selected.followed
-                                            Material.roundedScale: theme.radius
                                             focusPolicy: Qt.NoFocus
                                             onClicked: backend.toggleFollow()
-                                            contentItem: Label {
-                                                text: followButton.text
-                                                font: followButton.font
-                                                color: followButton.highlighted ? theme.accentForeground : theme.foreground
-                                                horizontalAlignment: Text.AlignHCenter
-                                                verticalAlignment: Text.AlignVCenter
-                                            }
                                         }
                                     }
 
-                                    Label {
+                                    PlainLabel {
                                         Layout.fillWidth: true
                                         text: win.selected.content || ""
                                         wrapMode: Text.Wrap
                                         textFormat: Text.PlainText
-                                        font.pixelSize: 17
+                                        font.pixelSize: win.fontSize("body", 17)
                                         lineHeight: 1.3
                                     }
 
-                                    Label {
+                                    PlainLabel {
                                         Layout.fillWidth: true
                                         visible: win.selected.replyTo !== undefined && win.selected.replyTo.length > 0
                                         text: win.selected.replyTo !== undefined && win.selected.replyTo.length > 0
                                               ? qsTr("Reply to %1").arg(backend.shortKey(backend.noteFor(win.selected.replyTo[0])))
                                               : ""
-                                        color: theme.colors.muted || theme.foreground
-                                        font.pixelSize: 12
+                                        color: win.muted
+                                        font.pixelSize: win.fontSize("body", 12)
                                     }
 
                                     Rectangle {
                                         Layout.fillWidth: true
                                         Layout.preferredHeight: 1
-                                        color: theme.colors.selection || theme.colors.muted
+                                        color: win.line
                                     }
 
                                     RowLayout {
                                         Layout.fillWidth: true
                                         spacing: 12
 
-                                        Label {
+                                        PlainLabel {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight
                                             text: qsTr("Note ID: %1").arg(backend.shortKey(backend.noteFor(win.selected.id || "")))
-                                            color: theme.colors.muted || theme.foreground
-                                            font.pixelSize: 12
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("body", 12)
                                         }
-                                        Button {
+                                        PanelButton {
                                             id: copyButton
                                             objectName: "copyButton"
                                             text: qsTr("Copy")
-                                            Material.roundedScale: theme.radius
                                             focusPolicy: Qt.NoFocus
                                             onClicked: backend.copyText(win.selected.content || "")
-                                            contentItem: Label {
-                                                text: copyButton.text
-                                                font: copyButton.font
-                                                color: theme.foreground
-                                                horizontalAlignment: Text.AlignHCenter
-                                                verticalAlignment: Text.AlignVCenter
-                                            }
                                         }
                                     }
 
@@ -519,17 +623,17 @@ ApplicationWindow {
                                 spacing: 14
                                 visible: backend.noteCount === 0
 
-                                Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     horizontalAlignment: Text.AlignHCenter
                                     wrapMode: Text.Wrap
                                     text: backend.loading ? qsTr("Loading notes…")
                                           : backend.hasIdentity ? qsTr("Your feed is quiet") : qsTr("Welcome to Qtnostr")
-                                    font.pixelSize: 26
+                                    font.pixelSize: win.fontSize("display", 26)
                                     font.bold: true
                                 }
 
-                                Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     horizontalAlignment: Text.AlignHCenter
                                     wrapMode: Text.Wrap
@@ -538,8 +642,8 @@ ApplicationWindow {
                                           : backend.hasIdentity
                                             ? qsTr("Follow people you want to hear from, or browse the public timeline.")
                                             : qsTr("Read and write on Nostr from the keyboard. Create an identity, or browse the public timeline first.")
-                                    color: theme.colors.muted || theme.foreground
-                                    font.pixelSize: 14
+                                    color: win.muted
+                                    font.pixelSize: win.fontSize("title", 14)
                                     lineHeight: 1.3
                                 }
 
@@ -547,57 +651,33 @@ ApplicationWindow {
                                     Layout.alignment: Qt.AlignHCenter
                                     spacing: 10
 
-                                    Button {
+                                    PanelButton {
                                         id: createButton
                                         objectName: "createIdentityButton"
                                         visible: !backend.hasIdentity
                                         text: qsTr("Create identity")
                                         highlighted: true
-                                        Material.roundedScale: theme.radius
                                         focusPolicy: Qt.NoFocus
                                         onClicked: {
                                             if (backend.generateIdentity())
                                                 win.openIdentity()
                                         }
-                                        contentItem: Label {
-                                            text: createButton.text
-                                            font: createButton.font
-                                            color: theme.accentForeground
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                        }
                                     }
-                                    Button {
+                                    PanelButton {
                                         id: importButton
                                         objectName: "importKeyButton"
                                         visible: !backend.hasIdentity
                                         text: qsTr("Import key")
-                                        Material.roundedScale: theme.radius
                                         focusPolicy: Qt.NoFocus
                                         onClicked: win.openIdentity()
-                                        contentItem: Label {
-                                            text: importButton.text
-                                            font: importButton.font
-                                            color: theme.foreground
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                        }
                                     }
-                                    Button {
+                                    PanelButton {
                                         id: publicButton
                                         objectName: "browsePublicButton"
                                         visible: !backend.publicMode
                                         text: qsTr("Browse public")
-                                        Material.roundedScale: theme.radius
                                         focusPolicy: Qt.NoFocus
                                         onClicked: backend.browsePublic()
-                                        contentItem: Label {
-                                            text: publicButton.text
-                                            font: publicButton.font
-                                            color: theme.foreground
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                        }
                                     }
                                 }
                             }
@@ -625,42 +705,42 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 spacing: 12
 
-                                Label {
+                                PlainLabel {
                                     Layout.fillWidth: true
                                     elide: Text.ElideRight
                                     text: win.selected.author || ""
-                                    font.pixelSize: 20
+                                    font.pixelSize: win.fontSize("heading", 20)
                                     font.bold: true
                                 }
-                                Label {
+                                PlainLabel {
                                     text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
-                                    color: theme.colors.muted || theme.foreground
-                                    font.pixelSize: 13
+                                    color: win.muted
+                                    font.pixelSize: win.fontSize("subtitle", 13)
                                 }
-                                Label {
+                                PlainLabel {
                                     text: qsTr("Esc")
-                                    color: theme.colors.muted || theme.foreground
-                                    font.pixelSize: 12
+                                    color: win.muted
+                                    font.pixelSize: win.fontSize("body", 12)
                                 }
                             }
 
-                            Label {
+                            PlainLabel {
                                 Layout.fillWidth: true
                                 visible: backend.noteCount > 0
                                 text: win.selected.content || ""
                                 wrapMode: Text.Wrap
                                 textFormat: Text.PlainText
-                                font.pixelSize: 24
+                                font.pixelSize: win.fontSize("display", 24)
                                 lineHeight: 1.35
                             }
 
-                            Label {
+                            PlainLabel {
                                 Layout.fillWidth: true
                                 visible: backend.noteCount === 0
                                 horizontalAlignment: Text.AlignHCenter
                                 text: qsTr("Nothing to read yet")
-                                color: theme.colors.muted || theme.foreground
-                                font.pixelSize: 18
+                                color: win.muted
+                                font.pixelSize: win.fontSize("heading", 18)
                             }
                         }
                     }
@@ -670,15 +750,15 @@ ApplicationWindow {
             // Footer: status, note count, relays.
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 30
-                color: theme.colors.lighter_background || theme.background
+                Layout.preferredHeight: Math.round(30 * win.layoutScale)
+                color: win.bg
 
                 Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
                     height: 1
-                    color: theme.colors.selection || theme.colors.muted
+                    color: win.line
                 }
 
                 RowLayout {
@@ -687,11 +767,11 @@ ApplicationWindow {
                     anchors.rightMargin: 20
                     spacing: 10
 
-                    Label {
+                    PlainLabel {
                         objectName: "statusText"
-                        font.pixelSize: 12
-                        color: (backend.publishing || backend.loading || backend.statusText !== "") ? theme.accent
-                                                                                                      : (theme.colors.muted || theme.foreground)
+                        font.pixelSize: win.fontSize("body", 12)
+                        color: (backend.publishing || backend.loading || backend.statusText !== "") ? win.accentColor
+                                                                                                      : (win.muted)
                         text: backend.publishing ? qsTr("Publishing…")
                               : backend.loading ? qsTr("Loading…")
                               : backend.statusText
@@ -699,21 +779,21 @@ ApplicationWindow {
 
                     Item { Layout.fillWidth: true }
 
-                    Label {
-                        font.pixelSize: 12
-                        color: theme.colors.muted || theme.foreground
+                    PlainLabel {
+                        font.pixelSize: win.fontSize("body", 12)
+                        color: win.muted
                         text: qsTr("%Ln notes", "", backend.noteCount)
                     }
-                    Label {
+                    PlainLabel {
                         visible: !demo
-                        font.pixelSize: 12
-                        color: theme.colors.muted || theme.foreground
+                        font.pixelSize: win.fontSize("body", 12)
+                        color: win.muted
                         text: "·"
                     }
-                    Label {
+                    PlainLabel {
                         visible: !demo
-                        font.pixelSize: 12
-                        color: theme.colors.muted || theme.foreground
+                        font.pixelSize: win.fontSize("body", 12)
+                        color: win.muted
                         text: qsTr("%1/%2 relays").arg(backend.connectedRelays).arg(backend.relayCount)
                     }
                 }
@@ -729,17 +809,17 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: backend.publishing ? Popup.NoAutoClose : Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         onOpened: {
             backend.clearError()
             composeField.forceActiveFocus()
+            Qt.callLater(win.ensureFocusVisible)
         }
         onRejected: {
             if (win.composeDirty)
@@ -752,96 +832,105 @@ ApplicationWindow {
             backend.publishNote(composeField.text)
         }
 
-        ColumnLayout {
-            implicitWidth: 560
-            spacing: 12
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: composeFlick
+            objectName: "composeFlick"
+            implicitWidth: composeBody.implicitWidth
+            implicitHeight: Math.min(composeBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: composeBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(composeFlick, event, false) }
+            // Layout changes move the focused field and error label; wait
+            // until the new geometry settles before scrolling to them.
+            onContentHeightChanged: Qt.callLater(win.ensureDialogVisible)
+            onHeightChanged: Qt.callLater(win.ensureDialogVisible)
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("New note")
-                font.pixelSize: 18
-                font.bold: true
+            ScrollBar.vertical: ScrollBar {
+                policy: composeFlick.contentHeight > composeFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
 
-            TextArea {
-                id: composeField
-                objectName: "composeField"
-                Layout.fillWidth: true
-                implicitHeight: 180
-                placeholderText: qsTr("What's on your mind?")
-                placeholderTextColor: theme.colors.muted || theme.foreground
-                color: theme.foreground
-                font.pixelSize: 15
-                wrapMode: TextEdit.Wrap
-                selectByMouse: true
-                readOnly: backend.publishing
-                background: Rectangle {
-                    color: theme.background
-                    border.color: composeField.activeFocus ? theme.accent : (theme.colors.selection || theme.colors.muted)
-                    radius: Math.min(4, theme.radius)
+            ColumnLayout {
+                id: composeBody
+                width: composeFlick.width - composeFlick.gutter
+                implicitWidth: Math.min(Math.round(560 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 12
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("New note")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
                 }
-                onTextChanged: {
-                    if (backend.error !== "")
-                        backend.clearError()
-                }
-            }
 
-            Label {
-                Layout.fillWidth: true
-                visible: backend.publishing
-                text: qsTr("Publishing…")
-                color: theme.accent
-                font.pixelSize: 12
-            }
-
-            Label {
-                Layout.fillWidth: true
-                visible: backend.error !== "" && !backend.publishing
-                text: backend.error
-                color: theme.colors.red
-                wrapMode: Text.Wrap
-                font.pixelSize: 12
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Item { Layout.fillWidth: true }
-
-                Button {
-                    id: cancelComposeButton
-                    objectName: "cancelComposeButton"
-                    text: qsTr("Cancel")
-                    enabled: !backend.publishing
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: composeDialog.reject()
-                    contentItem: Label {
-                        text: cancelComposeButton.text
-                        font: cancelComposeButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                TextArea {
+                    id: composeField
+                    objectName: "composeField"
+                    Layout.fillWidth: true
+                    implicitHeight: Math.round(180 * win.layoutScale)
+                    placeholderText: qsTr("What's on your mind?")
+                    placeholderTextColor: win.muted
+                    color: win.fg
+                    font.pixelSize: win.fontSize("title", 15)
+                    wrapMode: TextEdit.Wrap
+                    selectByMouse: true
+                    readOnly: backend.publishing
+                    background: Rectangle {
+                        color: win.panel
+                        border.width: 1
+                        border.color: composeField.activeFocus ? win.accentColor : win.line
+                    }
+                    onTextChanged: {
+                        if (backend.error !== "")
+                            backend.clearError()
                     }
                 }
-                Button {
-                    id: publishButton
-                    objectName: "publishButton"
-                    text: backend.publishing ? qsTr("Publishing…") : qsTr("Publish")
-                    highlighted: true
-                    enabled: !backend.publishing && win.composeDirty
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: composeDialog.tryPublish()
-                    contentItem: Label {
-                        text: publishButton.text
-                        font: publishButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: backend.publishing
+                    text: qsTr("Publishing…")
+                    color: win.accentColor
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                PlainLabel {
+                    id: composeError
+                    objectName: "composeError"
+                    Layout.fillWidth: true
+                    visible: backend.error !== "" && !backend.publishing
+                    text: backend.error
+                    color: win.accentColor
+                    wrapMode: Text.Wrap
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+
+                    PanelButton {
+                        id: cancelComposeButton
+                        objectName: "cancelComposeButton"
+                        text: qsTr("Cancel")
+                        enabled: !backend.publishing
+                        focusPolicy: Qt.NoFocus
+                        onClicked: composeDialog.reject()
+                    }
+                    PanelButton {
+                        id: publishButton
+                        objectName: "publishButton"
+                        text: backend.publishing ? qsTr("Publishing…") : qsTr("Publish")
+                        highlighted: true
+                        enabled: !backend.publishing && win.composeDirty
+                        focusPolicy: Qt.NoFocus
+                        onClicked: composeDialog.tryPublish()
                     }
                 }
             }
@@ -854,13 +943,12 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         onOpened: keepWritingButton.forceActiveFocus()
         onRejected: {
@@ -870,63 +958,65 @@ ApplicationWindow {
             })
         }
 
-        ColumnLayout {
-            implicitWidth: 380
-            spacing: 14
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: discardFlick
+            implicitWidth: discardBody.implicitWidth
+            implicitHeight: Math.min(discardBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: discardBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(discardFlick, event, false) }
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Discard this note?")
-                font.pixelSize: 18
-                font.bold: true
+            ScrollBar.vertical: ScrollBar {
+                policy: discardFlick.contentHeight > discardFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: qsTr("Your note hasn't been published. Discard it?")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 13
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
 
-                Item { Layout.fillWidth: true }
+            ColumnLayout {
+                id: discardBody
+                width: discardFlick.width - discardFlick.gutter
+                implicitWidth: Math.min(Math.round(380 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 14
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                Button {
-                    id: keepWritingButton
-                    objectName: "keepWritingButton"
-                    text: qsTr("Keep writing")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: discardDialog.reject()
-                    contentItem: Label {
-                        text: keepWritingButton.text
-                        font: keepWritingButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Discard this note?")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
                 }
-                Button {
-                    id: discardButton
-                    objectName: "discardButton"
-                    text: qsTr("Discard")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: {
-                        composeField.text = ""
-                        discardDialog.accept()
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Your note hasn't been published. Discard it?")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("subtitle", 13)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+
+                    PanelButton {
+                        id: keepWritingButton
+                        objectName: "keepWritingButton"
+                        text: qsTr("Keep writing")
+                        focusPolicy: Qt.TabFocus
+                        onClicked: discardDialog.reject()
                     }
-                    contentItem: Label {
-                        text: discardButton.text
-                        font: discardButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                    PanelButton {
+                        id: discardButton
+                        objectName: "discardButton"
+                        text: qsTr("Discard")
+                        highlighted: true
+                        focusPolicy: Qt.TabFocus
+                        onClicked: {
+                            composeField.text = ""
+                            discardDialog.accept()
+                        }
                     }
                 }
             }
@@ -939,258 +1029,224 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         property bool revealSecret: false
         onOpened: {
             backend.clearError()
             revealSecret = false
             importField.forceActiveFocus()
+            Qt.callLater(win.ensureFocusVisible)
         }
 
-        ColumnLayout {
-            implicitWidth: 600
-            spacing: 12
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: identityFlick
+            objectName: "identityFlick"
+            implicitWidth: identityBody.implicitWidth
+            implicitHeight: Math.min(identityBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: identityBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(identityFlick, event, false) }
+            // Layout changes move the focused field and error label; wait
+            // until the new geometry settles before scrolling to them.
+            onContentHeightChanged: Qt.callLater(win.ensureDialogVisible)
+            onHeightChanged: Qt.callLater(win.ensureDialogVisible)
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Identity")
-                font.pixelSize: 18
-                font.bold: true
+            ScrollBar.vertical: ScrollBar {
+                policy: identityFlick.contentHeight > identityFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
 
             ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                visible: backend.hasIdentity
+                id: identityBody
+                width: identityFlick.width - identityFlick.gutter
+                implicitWidth: Math.min(Math.round(600 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 12
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                Label {
+                PlainLabel {
                     Layout.fillWidth: true
-                    text: backend.displayName
-                    font.pixelSize: 16
+                    text: qsTr("Identity")
+                    font.pixelSize: win.fontSize("heading", 18)
                     font.bold: true
-                }
-
-                Label {
-                    text: qsTr("Public key (npub)")
-                    color: theme.colors.muted || theme.foreground
-                    font.pixelSize: 12
-                }
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    TextField {
-                        objectName: "npubField"
-                        Layout.fillWidth: true
-                        readOnly: true
-                        selectByMouse: true
-                        text: backend.npub
-                        font.pixelSize: 11
-                        Material.roundedScale: theme.radius
-                    }
-                    Button {
-                        id: copyNpubButton
-                        objectName: "copyNpubButton"
-                        text: qsTr("Copy")
-                        Material.roundedScale: theme.radius
-                        focusPolicy: Qt.NoFocus
-                        onClicked: backend.copyText(backend.npub)
-                        contentItem: Label {
-                            text: copyNpubButton.text
-                            font: copyNpubButton.font
-                            color: theme.foreground
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                    }
                 }
 
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    visible: backend.canPublish
+                    visible: backend.hasIdentity
 
-                    Label {
-                        text: qsTr("Secret key (nsec)")
-                        color: theme.colors.muted || theme.foreground
-                        font.pixelSize: 12
+                    PlainLabel {
+                        Layout.fillWidth: true
+                        text: backend.displayName
+                        font.pixelSize: win.fontSize("heading", 16)
+                        font.bold: true
+                    }
+
+                    PlainLabel {
+                        text: qsTr("Public key (npub)")
+                        color: win.muted
+                        font.pixelSize: win.fontSize("body", 12)
                     }
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8
 
                         TextField {
-                            objectName: "nsecField"
+                            objectName: "npubField"
                             Layout.fillWidth: true
                             readOnly: true
                             selectByMouse: true
-                            text: identityDialog.revealSecret ? backend.nsec : "••••••••••••••••••••••••••••••"
-                            font.pixelSize: 11
-                            Material.roundedScale: theme.radius
+                            text: backend.npub
+                            font.pixelSize: win.fontSize("body-small", 11)
                         }
-                        Button {
-                            id: revealButton
-                            text: identityDialog.revealSecret ? qsTr("Hide") : qsTr("Show")
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
-                            onClicked: identityDialog.revealSecret = !identityDialog.revealSecret
-                            contentItem: Label {
-                                text: revealButton.text
-                                font: revealButton.font
-                                color: theme.foreground
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                        }
-                        Button {
-                            id: copyNsecButton
-                            objectName: "copyNsecButton"
+                        PanelButton {
+                            id: copyNpubButton
+                            objectName: "copyNpubButton"
                             text: qsTr("Copy")
-                            Material.roundedScale: theme.radius
                             focusPolicy: Qt.NoFocus
-                            onClicked: backend.copyText(backend.nsec)
-                            contentItem: Label {
-                                text: copyNsecButton.text
-                                font: copyNsecButton.font
-                                color: theme.foreground
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
+                            onClicked: backend.copyText(backend.npub)
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        visible: backend.canPublish
+
+                        PlainLabel {
+                            text: qsTr("Secret key (nsec)")
+                            color: win.muted
+                            font.pixelSize: win.fontSize("body", 12)
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            TextField {
+                                objectName: "nsecField"
+                                Layout.fillWidth: true
+                                readOnly: true
+                                selectByMouse: true
+                                text: identityDialog.revealSecret ? backend.nsec : "••••••••••••••••••••••••••••••"
+                                font.pixelSize: win.fontSize("body-small", 11)
+                            }
+                            PanelButton {
+                                id: revealButton
+                                text: identityDialog.revealSecret ? qsTr("Hide") : qsTr("Show")
+                                focusPolicy: Qt.NoFocus
+                                onClicked: identityDialog.revealSecret = !identityDialog.revealSecret
+                            }
+                            PanelButton {
+                                id: copyNsecButton
+                                objectName: "copyNsecButton"
+                                text: qsTr("Copy")
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.copyText(backend.nsec)
                             }
                         }
                     }
+
+                    PlainLabel {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        visible: backend.readOnly
+                        text: qsTr("This is a public key only. Import your nsec key to publish notes and follow people.")
+                        color: win.accentColor
+                        font.pixelSize: win.fontSize("body", 12)
+                    }
+
+                    PlainLabel {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: qsTr("Your secret key is stored only on this computer. Back it up somewhere safe.")
+                        color: win.muted
+                        font.pixelSize: win.fontSize("body", 12)
+                    }
                 }
 
-                Label {
+                PlainLabel {
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    visible: backend.readOnly
-                    text: qsTr("This is a public key only. Import your nsec key to publish notes and follow people.")
-                    color: theme.accent
-                    font.pixelSize: 12
+                    visible: !backend.hasIdentity
+                    text: qsTr("No identity yet. Create one to write notes, or import a key you already have.")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("subtitle", 13)
                 }
 
-                Label {
+                PlainLabel {
+                    text: qsTr("Import a key")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+                RowLayout {
                     Layout.fillWidth: true
+                    spacing: 8
+
+                    TextField {
+                        id: importField
+                        objectName: "importField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("nsec1… or npub1…")
+                        font.pixelSize: win.fontSize("body", 12)
+                        onAccepted: identityDialog.tryImport()
+                    }
+                    PanelButton {
+                        id: importKeyButton
+                        objectName: "importButton"
+                        text: qsTr("Import")
+                        highlighted: true
+                        focusPolicy: Qt.NoFocus
+                        onClicked: identityDialog.tryImport()
+                    }
+                }
+
+                PlainLabel {
+                    id: identityError
+                    objectName: "identityError"
+                    Layout.fillWidth: true
+                    visible: backend.error !== ""
+                    text: backend.error
+                    color: win.accentColor
                     wrapMode: Text.Wrap
-                    text: qsTr("Your secret key is stored only on this computer. Back it up somewhere safe.")
-                    color: theme.colors.muted || theme.foreground
-                    font.pixelSize: 12
+                    font.pixelSize: win.fontSize("body", 12)
                 }
-            }
 
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                visible: !backend.hasIdentity
-                text: qsTr("No identity yet. Create one to write notes, or import a key you already have.")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 13
-            }
-
-            Label {
-                text: qsTr("Import a key")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 12
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
-                TextField {
-                    id: importField
-                    objectName: "importField"
+                RowLayout {
                     Layout.fillWidth: true
-                    placeholderText: qsTr("nsec1… or npub1…")
-                    font.pixelSize: 12
-                    Material.roundedScale: theme.radius
-                    onAccepted: identityDialog.tryImport()
-                }
-                Button {
-                    id: importKeyButton
-                    objectName: "importButton"
-                    text: qsTr("Import")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: identityDialog.tryImport()
-                    contentItem: Label {
-                        text: importKeyButton.text
-                        font: importKeyButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                }
-            }
+                    spacing: 10
 
-            Label {
-                Layout.fillWidth: true
-                visible: backend.error !== ""
-                text: backend.error
-                color: theme.colors.red
-                wrapMode: Text.Wrap
-                font.pixelSize: 12
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Button {
-                    id: newIdentityButton
-                    objectName: "newIdentityButton"
-                    visible: backend.hasIdentity
-                    text: qsTr("New identity")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: identityConfirmDialog.ask("new")
-                    contentItem: Label {
-                        text: newIdentityButton.text
-                        font: newIdentityButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                    PanelButton {
+                        id: newIdentityButton
+                        objectName: "newIdentityButton"
+                        visible: backend.hasIdentity
+                        text: qsTr("New identity")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: identityConfirmDialog.ask("new")
                     }
-                }
-                Button {
-                    id: logoutButton
-                    objectName: "logoutButton"
-                    visible: backend.hasIdentity
-                    text: qsTr("Log out")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: identityConfirmDialog.ask("logout")
-                    contentItem: Label {
-                        text: logoutButton.text
-                        font: logoutButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                    PanelButton {
+                        id: logoutButton
+                        objectName: "logoutButton"
+                        visible: backend.hasIdentity
+                        text: qsTr("Log out")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: identityConfirmDialog.ask("logout")
                     }
-                }
-                Item { Layout.fillWidth: true }
-                Button {
-                    id: closeIdentityButton
-                    objectName: "closeIdentityButton"
-                    text: qsTr("Close")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: identityDialog.close()
-                    contentItem: Label {
-                        text: closeIdentityButton.text
-                        font: closeIdentityButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                    Item { Layout.fillWidth: true }
+                    PanelButton {
+                        id: closeIdentityButton
+                        objectName: "closeIdentityButton"
+                        text: qsTr("Close")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: identityDialog.close()
                     }
                 }
             }
@@ -1210,13 +1266,12 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         property string action: "new"
         function ask(what) {
@@ -1225,71 +1280,73 @@ ApplicationWindow {
         }
         onOpened: cancelIdentityButton.forceActiveFocus()
 
-        ColumnLayout {
-            implicitWidth: 420
-            spacing: 14
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: identityConfirmFlick
+            implicitWidth: identityConfirmBody.implicitWidth
+            implicitHeight: Math.min(identityConfirmBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: identityConfirmBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(identityConfirmFlick, event, false) }
 
-            Label {
-                Layout.fillWidth: true
-                text: identityConfirmDialog.action === "new" ? qsTr("Replace your identity?") : qsTr("Log out?")
-                font.pixelSize: 18
-                font.bold: true
+            ScrollBar.vertical: ScrollBar {
+                policy: identityConfirmFlick.contentHeight > identityConfirmFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: identityConfirmDialog.action === "new"
-                      ? qsTr("This computer only holds your current secret key. If you haven't backed up its nsec key, it will be lost.")
-                      : qsTr("Make sure you have copied your nsec key first. Logging out removes the identity from this computer.")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 13
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
 
-                Item { Layout.fillWidth: true }
+            ColumnLayout {
+                id: identityConfirmBody
+                width: identityConfirmFlick.width - identityConfirmFlick.gutter
+                implicitWidth: Math.min(Math.round(420 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 14
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                Button {
-                    id: cancelIdentityButton
-                    objectName: "cancelIdentityButton"
-                    text: qsTr("Cancel")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: identityConfirmDialog.reject()
-                    contentItem: Label {
-                        text: cancelIdentityButton.text
-                        font: cancelIdentityButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: identityConfirmDialog.action === "new" ? qsTr("Replace your identity?") : qsTr("Log out?")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
                 }
-                Button {
-                    id: confirmIdentityButton
-                    objectName: "confirmIdentityButton"
-                    text: identityConfirmDialog.action === "new" ? qsTr("Replace") : qsTr("Log out")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: {
-                        if (identityConfirmDialog.action === "new") {
-                            if (backend.generateIdentity())
-                                identityDialog.close()
-                        } else if (identityConfirmDialog.action === "logout") {
-                            backend.logout()
-                            identityDialog.close()
-                        }
-                        identityConfirmDialog.accept()
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: identityConfirmDialog.action === "new"
+                          ? qsTr("This computer only holds your current secret key. If you haven't backed up its nsec key, it will be lost.")
+                          : qsTr("Make sure you have copied your nsec key first. Logging out removes the identity from this computer.")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("subtitle", 13)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+
+                    PanelButton {
+                        id: cancelIdentityButton
+                        objectName: "cancelIdentityButton"
+                        text: qsTr("Cancel")
+                        focusPolicy: Qt.TabFocus
+                        onClicked: identityConfirmDialog.reject()
                     }
-                    contentItem: Label {
-                        text: confirmIdentityButton.text
-                        font: confirmIdentityButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                    PanelButton {
+                        id: confirmIdentityButton
+                        objectName: "confirmIdentityButton"
+                        text: identityConfirmDialog.action === "new" ? qsTr("Replace") : qsTr("Log out")
+                        highlighted: true
+                        focusPolicy: Qt.TabFocus
+                        onClicked: {
+                            if (identityConfirmDialog.action === "new") {
+                                if (backend.generateIdentity())
+                                    identityDialog.close()
+                            } else if (identityConfirmDialog.action === "logout") {
+                                backend.logout()
+                                identityDialog.close()
+                            }
+                            identityConfirmDialog.accept()
+                        }
                     }
                 }
             }
@@ -1302,17 +1359,17 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         onOpened: {
             backend.clearError()
             relayField.forceActiveFocus()
+            Qt.callLater(win.ensureFocusVisible)
         }
 
         function tryAdd() {
@@ -1320,135 +1377,141 @@ ApplicationWindow {
                 relayField.text = ""
         }
 
-        ColumnLayout {
-            implicitWidth: 520
-            spacing: 12
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: relaysFlick
+            objectName: "relaysFlick"
+            implicitWidth: relaysBody.implicitWidth
+            implicitHeight: Math.min(relaysBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: relaysBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(relaysFlick, event, false) }
+            // Layout changes move the focused field and error label; wait
+            // until the new geometry settles before scrolling to them.
+            onContentHeightChanged: Qt.callLater(win.ensureDialogVisible)
+            onHeightChanged: Qt.callLater(win.ensureDialogVisible)
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Relays")
-                font.pixelSize: 18
-                font.bold: true
-            }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: qsTr("Notes are read from and published to these relays.")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 13
-            }
-
-            ListView {
-                id: relayList
-                objectName: "relayList"
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(240, Math.max(44, backend.relays.length * 40))
-                clip: true
-                model: backend.relays
-                spacing: 2
-
-                delegate: Rectangle {
-                    required property var modelData
-                    width: ListView.view.width
-                    height: 40
-                    radius: Math.min(4, theme.radius)
-                    color: "transparent"
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 4
-                        anchors.rightMargin: 4
-                        spacing: 10
-
-                        Rectangle {
-                            Layout.preferredWidth: 8
-                            Layout.preferredHeight: 8
-                            radius: 4
-                            color: modelData.connected ? theme.colors.green : theme.colors.muted
-                        }
-                        Label {
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                            text: modelData.url
-                            font.pixelSize: 13
-                        }
-                        Label {
-                            text: modelData.connected ? qsTr("connected") : qsTr("offline")
-                            color: theme.colors.muted || theme.foreground
-                            font.pixelSize: 12
-                        }
-                        ToolButton {
-                            text: "×"
-                            font.pixelSize: 16
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
-                            onClicked: backend.removeRelay(modelData.url)
-                        }
-                    }
-                }
+            ScrollBar.vertical: ScrollBar {
+                policy: relaysFlick.contentHeight > relaysFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
+            ColumnLayout {
+                id: relaysBody
+                width: relaysFlick.width - relaysFlick.gutter
+                implicitWidth: Math.min(Math.round(520 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 12
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                TextField {
-                    id: relayField
-                    objectName: "relayField"
+                PlainLabel {
                     Layout.fillWidth: true
-                    placeholderText: qsTr("wss://relay.example.com")
-                    font.pixelSize: 12
-                    Material.roundedScale: theme.radius
-                    onAccepted: relaysDialog.tryAdd()
+                    text: qsTr("Relays")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
                 }
-                Button {
-                    id: addRelayButton
-                    objectName: "addRelayButton"
-                    text: qsTr("Add")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: relaysDialog.tryAdd()
-                    contentItem: Label {
-                        text: addRelayButton.text
-                        font: addRelayButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Notes are read from and published to these relays.")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("subtitle", 13)
+                }
+
+                ListView {
+                    id: relayList
+                    objectName: "relayList"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(Math.round(240 * win.layoutScale), Math.max(Math.round(44 * win.layoutScale), backend.relays.length * Math.round(40 * win.layoutScale)))
+                    clip: true
+                    model: backend.relays
+                    spacing: 2
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: ListView.view.width
+                        height: Math.round(40 * win.layoutScale)
+                        color: "transparent"
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 4
+                            anchors.rightMargin: 4
+                            spacing: 10
+
+                            Rectangle {
+                                Layout.preferredWidth: 8
+                                Layout.preferredHeight: 8
+                                radius: 4
+                                color: modelData.connected ? win.accentColor : win.muted
+                            }
+                            PlainLabel {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: modelData.url
+                                font.pixelSize: win.fontSize("subtitle", 13)
+                            }
+                            PlainLabel {
+                                text: modelData.connected ? qsTr("connected") : qsTr("offline")
+                                color: win.muted
+                                font.pixelSize: win.fontSize("body", 12)
+                            }
+                            ToolButton {
+                                text: "×"
+                                font.pixelSize: win.fontSize("heading", 16)
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.removeRelay(modelData.url)
+                            }
+                        }
                     }
                 }
-            }
 
-            Label {
-                Layout.fillWidth: true
-                visible: backend.error !== ""
-                text: backend.error
-                color: theme.colors.red
-                wrapMode: Text.Wrap
-                font.pixelSize: 12
-            }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
+                    TextField {
+                        id: relayField
+                        objectName: "relayField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("wss://relay.example.com")
+                        font.pixelSize: win.fontSize("body", 12)
+                        onAccepted: relaysDialog.tryAdd()
+                    }
+                    PanelButton {
+                        id: addRelayButton
+                        objectName: "addRelayButton"
+                        text: qsTr("Add")
+                        highlighted: true
+                        focusPolicy: Qt.NoFocus
+                        onClicked: relaysDialog.tryAdd()
+                    }
+                }
 
-                Item { Layout.fillWidth: true }
+                PlainLabel {
+                    id: relaysError
+                    objectName: "relaysError"
+                    Layout.fillWidth: true
+                    visible: backend.error !== ""
+                    text: backend.error
+                    color: win.accentColor
+                    wrapMode: Text.Wrap
+                    font.pixelSize: win.fontSize("body", 12)
+                }
 
-                Button {
-                    id: closeRelaysButton
-                    objectName: "closeRelaysButton"
-                    text: qsTr("Close")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.NoFocus
-                    onClicked: relaysDialog.close()
-                    contentItem: Label {
-                        text: closeRelaysButton.text
-                        font: closeRelaysButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+
+                    PanelButton {
+                        id: closeRelaysButton
+                        objectName: "closeRelaysButton"
+                        text: qsTr("Close")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: relaysDialog.close()
                     }
                 }
             }
@@ -1461,70 +1524,71 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         closePolicy: Popup.CloseOnEscape
-        Material.roundedScale: theme.radius
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
         onOpened: cancelQuitButton.forceActiveFocus()
 
-        ColumnLayout {
-            implicitWidth: 420
-            spacing: 14
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        Flickable {
+            id: quitFlick
+            implicitWidth: quitBody.implicitWidth
+            implicitHeight: Math.min(quitBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: quitBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(quitFlick, event, false) }
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Quit while publishing?")
-                font.pixelSize: 18
-                font.bold: true
+            ScrollBar.vertical: ScrollBar {
+                policy: quitFlick.contentHeight > quitFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
-            Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: qsTr("A note is still being sent to the relays. If you quit now it may not arrive.")
-                color: theme.colors.muted || theme.foreground
-                font.pixelSize: 13
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
 
-                Item { Layout.fillWidth: true }
+            ColumnLayout {
+                id: quitBody
+                width: quitFlick.width - quitFlick.gutter
+                implicitWidth: Math.min(Math.round(420 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 14
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                Button {
-                    id: cancelQuitButton
-                    objectName: "cancelQuitButton"
-                    text: qsTr("Wait")
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: quitDialog.reject()
-                    contentItem: Label {
-                        text: cancelQuitButton.text
-                        font: cancelQuitButton.font
-                        color: theme.foreground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Quit while publishing?")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
                 }
-                Button {
-                    id: confirmQuitButton
-                    objectName: "confirmQuitButton"
-                    text: qsTr("Quit anyway")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    focusPolicy: Qt.TabFocus
-                    onClicked: Qt.quit()
-                    contentItem: Label {
-                        text: confirmQuitButton.text
-                        font: confirmQuitButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("A note is still being sent to the relays. If you quit now it may not arrive.")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("subtitle", 13)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+
+                    PanelButton {
+                        id: cancelQuitButton
+                        objectName: "cancelQuitButton"
+                        text: qsTr("Wait")
+                        focusPolicy: Qt.TabFocus
+                        onClicked: quitDialog.reject()
+                    }
+                    PanelButton {
+                        id: confirmQuitButton
+                        objectName: "confirmQuitButton"
+                        text: qsTr("Quit anyway")
+                        highlighted: true
+                        focusPolicy: Qt.TabFocus
+                        onClicked: Qt.quit()
                     }
                 }
             }
@@ -1537,62 +1601,114 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        padding: 24
+        padding: win.dialogPadding
         background: Rectangle {
-            color: theme.background
-            border.color: theme.colors.selection || theme.colors.muted
-            radius: theme.radius
+            color: win.bg
+            border.color: win.line
+            border.width: 1
         }
 
-        ColumnLayout {
-            implicitWidth: 520
-            spacing: 10
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        onOpened: {
+            helpFlick.contentY = 0
+            helpFlick.forceActiveFocus()
+        }
 
-            Label {
-                Layout.fillWidth: true
-                text: qsTr("Keyboard shortcuts")
-                font.pixelSize: 18
-                font.bold: true
+        Flickable {
+            id: helpFlick
+            objectName: "helpFlick"
+            focus: true
+            implicitWidth: helpBody.implicitWidth
+            implicitHeight: Math.min(helpBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: helpBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(helpFlick, event, true) }
+
+            ScrollBar.vertical: ScrollBar {
+                policy: helpFlick.contentHeight > helpFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
             }
 
-            Repeater {
-                model: [
-                    { keys: "Space / N", action: qsTr("Write a new note") },
-                    { keys: "Up / Down / K / J", action: qsTr("Move through the notes") },
-                    { keys: "Home / End", action: qsTr("Jump to the first or last note") },
-                    { keys: "Return", action: qsTr("Read the selected note full screen") },
-                    { keys: "F", action: qsTr("Follow or unfollow the author") },
-                    { keys: "T", action: qsTr("Switch between your feed and the public timeline") },
-                    { keys: "C", action: qsTr("Copy the selected note's text") },
-                    { keys: "R", action: qsTr("Manage relays") },
-                    { keys: "I", action: qsTr("Identity and keys") },
-                    { keys: "Ctrl+Return", action: qsTr("Publish the note from the editor") },
-                    { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, or leave full-screen reading") },
-                    { keys: "?", action: qsTr("Show or hide the shortcuts") },
-                    { keys: "Q", action: qsTr("Quit") }
-                ]
-                delegate: RowLayout {
-                    required property var modelData
-                    Layout.fillWidth: true
-                    spacing: 20
+            ColumnLayout {
+                id: helpBody
+                width: helpFlick.width - helpFlick.gutter
+                implicitWidth: Math.min(Math.round(520 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 10
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                    Label {
-                        Layout.preferredWidth: 132
-                        text: modelData.keys
-                        color: theme.accent
-                        font.bold: true
-                        font.pixelSize: 13
-                    }
-                    Label {
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Keyboard shortcuts")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
+                }
+
+                Repeater {
+                    model: [
+                        { keys: "Space / N", action: qsTr("Write a new note") },
+                        { keys: "Up / Down / K / J", action: qsTr("Move through the notes") },
+                        { keys: "Home / End", action: qsTr("Jump to the first or last note") },
+                        { keys: "Return", action: qsTr("Read the selected note full screen") },
+                        { keys: "F", action: qsTr("Follow or unfollow the author") },
+                        { keys: "T", action: qsTr("Switch between your feed and the public timeline") },
+                        { keys: "C", action: qsTr("Copy the selected note's text") },
+                        { keys: "R", action: qsTr("Manage relays") },
+                        { keys: "I", action: qsTr("Identity and keys") },
+                        { keys: "Ctrl+Return", action: qsTr("Publish the note from the editor") },
+                        { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, or leave full-screen reading") },
+                        { keys: "?", action: qsTr("Show or hide the shortcuts") },
+                        { keys: "Q", action: qsTr("Quit") }
+                    ]
+                    delegate: RowLayout {
+                        required property var modelData
                         Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: modelData.action
-                        font.pixelSize: 13
+                        spacing: 20
+
+                        PlainLabel {
+                            Layout.preferredWidth: Math.round(132 * win.layoutScale)
+                            text: modelData.keys
+                            color: win.accentColor
+                            font.bold: true
+                            font.pixelSize: win.fontSize("subtitle", 13)
+                        }
+                        PlainLabel {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: modelData.action
+                            font.pixelSize: win.fontSize("subtitle", 13)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    // Frameless chrome: the 2px accent outline and bottom-right resize grip.
+    Rectangle {
+        z: 100
+        anchors.fill: parent
+        color: "transparent"
+        border.width: 2
+        border.color: win.accentColor
+    }
+
+    MouseArea {
+        objectName: "windowResizeGrip"
+        z: 110
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        width: 18
+        height: 18
+        cursorShape: Qt.SizeFDiagCursor
+        onPressed: win.startSystemResize(Qt.RightEdge | Qt.BottomEdge)
+
+        PlainLabel {
+            anchors.centerIn: parent
+            text: "◢"
+            color: win.muted
+            font.pixelSize: win.fontSize("caption", 12)
         }
     }
 }
