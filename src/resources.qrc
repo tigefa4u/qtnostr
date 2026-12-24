@@ -4,6 +4,7 @@
         <file alias="qtnostr.svg">../share/qtnostr.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
+        <file alias="i18n/id.json">i18n/id.json</file>
         <file alias="skill/SKILL.md">../share/qtnostr-skill.md</file>
     </qresource>
 </RCC>

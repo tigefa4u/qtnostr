@@ -2,8 +2,10 @@
 Type=Application
 Name=Qtnostr
 Name[da]=Qtnostr
+Name[id]=Qtnostr
 Comment=Read and write Nostr notes from the keyboard
 Comment[da]=Læs og skriv Nostr-noter fra tastaturet
+Comment[id]=Baca dan tulis catatan Nostr dari keyboard
 Exec=qtnostr
 Icon=qtnostr
 Terminal=false
