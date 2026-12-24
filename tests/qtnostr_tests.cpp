@@ -1,0 +1,1266 @@
+#include <QCryptographicHash>
+#include <QDir>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "backend.h"
+#include "nostr_crypto.h"
+#include "nostr_event.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+bool write(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+int lines(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// A hyprctl that answers with response.json beside it and counts its calls.
+QString fakeHyprctl(const QString &directory) {
+    const QString command = directory + "/hyprctl";
+    write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
+                       + "/response.json'\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                // The arguments after the text, to the call's closing parenthesis.
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+
+QByteArray keyOf(char byte) { return QByteArray(32, byte); }
+
+QString pubkeyOf(const QByteArray &seckey) {
+    QByteArray pubkey;
+    nostr::derivePubkey(seckey, &pubkey);
+    return nostr::bytesToHex(pubkey);
+}
+
+QJsonObject profileEvent(const QByteArray &seckey, const QString &name, qint64 createdAt) {
+    using namespace nostr;
+    const QJsonObject meta{{QStringLiteral("name"), name}, {QStringLiteral("display_name"), name}};
+    return Event::createSigned(0, QString::fromUtf8(QJsonDocument(meta).toJson(QJsonDocument::Compact)), {},
+                               seckey, createdAt)
+        .toJson();
+}
+
+// A relay speaking just enough NIP-01 over a plain WebSocket for the app's
+// client: handshake, text frames, EVENT/REQ/OK. It accepts published events
+// with OK unless a test turns autoOk off.
+class FakeRelay : public QObject {
+    Q_OBJECT
+
+public:
+    explicit FakeRelay(QObject *parent = nullptr) : QObject(parent) {
+        connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                m_sockets << socket;
+                m_buffers.insert(socket, {});
+                m_handshaken.insert(socket, false);
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket] { onReadyRead(socket); });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+
+    bool listen() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    QString url() const { return QStringLiteral("ws://127.0.0.1:%1").arg(m_server.serverPort()); }
+    int clientCount() const {
+        int count = 0;
+        for (const QPointer<QTcpSocket> &socket : m_sockets)
+            count += socket ? 1 : 0;
+        return count;
+    }
+
+    bool autoOk = true;
+    QList<QJsonArray> received;
+
+    void sendText(const QString &text) {
+        for (const QPointer<QTcpSocket> &socket : std::as_const(m_sockets)) {
+            if (socket && m_handshaken.value(socket.data()))
+                sendFrame(socket.data(), 0x1, text.toUtf8());
+        }
+    }
+
+    void sendEvent(const QJsonObject &event, const QString &subscriptionId = QStringLiteral("sub")) {
+        const QJsonArray array{QStringLiteral("EVENT"), subscriptionId, event};
+        sendText(QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    }
+
+    void sendOk(const QString &eventId, bool accepted, const QString &message = {}) {
+        const QJsonArray array{QStringLiteral("OK"), eventId, accepted, message};
+        sendText(QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    }
+
+    QJsonObject eventOfKind(int kind) const {
+        for (int i = received.size() - 1; i >= 0; --i) {
+            const QJsonArray &array = received.at(i);
+            if (array.size() >= 2 && array.at(0).toString() == QLatin1String("EVENT")
+                && array.at(1).toObject().value(QStringLiteral("kind")).toInt() == kind)
+                return array.at(1).toObject();
+        }
+        return {};
+    }
+
+    int countEventsOfKind(int kind) const {
+        int count = 0;
+        for (const QJsonArray &array : received) {
+            if (array.size() >= 2 && array.at(0).toString() == QLatin1String("EVENT")
+                && array.at(1).toObject().value(QStringLiteral("kind")).toInt() == kind)
+                ++count;
+        }
+        return count;
+    }
+
+    bool sawRequest() const {
+        for (const QJsonArray &array : received) {
+            if (array.size() >= 2 && array.at(0).toString() == QLatin1String("REQ"))
+                return true;
+        }
+        return false;
+    }
+
+    bool sawRequestStartingWith(const QString &prefix) const {
+        for (const QJsonArray &array : received) {
+            if (array.size() >= 2 && array.at(0).toString() == QLatin1String("REQ")
+                && array.at(1).toString().startsWith(prefix))
+                return true;
+        }
+        return false;
+    }
+
+    QString requestIdStartingWith(const QString &prefix) const {
+        for (int i = received.size() - 1; i >= 0; --i) {
+            const QJsonArray &array = received.at(i);
+            if (array.size() >= 2 && array.at(0).toString() == QLatin1String("REQ")
+                && array.at(1).toString().startsWith(prefix))
+                return array.at(1).toString();
+        }
+        return {};
+    }
+
+    void sendEose(const QString &subscriptionId) {
+        sendText(QString::fromUtf8(
+            QJsonDocument(QJsonArray{"EOSE", subscriptionId}).toJson(QJsonDocument::Compact)));
+    }
+
+private:
+    void onReadyRead(QTcpSocket *socket) {
+        QByteArray &buffer = m_buffers[socket];
+        buffer += socket->readAll();
+        if (!m_handshaken.value(socket)) {
+            const int end = buffer.indexOf("\r\n\r\n");
+            if (end < 0)
+                return;
+            const QByteArray head = buffer.left(end);
+            buffer.remove(0, end + 4);
+            QByteArray key;
+            for (const QByteArray &rawLine : head.split('\n')) {
+                const QByteArray line = rawLine.trimmed();
+                if (line.toLower().startsWith("sec-websocket-key:"))
+                    key = line.mid(line.indexOf(':') + 1).trimmed();
+            }
+            const QByteArray accept = QCryptographicHash::hash(
+                                          key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
+                                          QCryptographicHash::Sha1)
+                                          .toBase64();
+            socket->write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: "
+                          + accept + "\r\n\r\n");
+            socket->flush();
+            m_handshaken[socket] = true;
+        }
+        while (buffer.size() >= 2) {
+            const auto *data = reinterpret_cast<const unsigned char *>(buffer.constData());
+            const int opcode = data[0] & 0x0f;
+            const bool masked = data[1] & 0x80;
+            quint64 length = data[1] & 0x7f;
+            int offset = 2;
+            if (length == 126) {
+                if (buffer.size() < 4)
+                    return;
+                length = (static_cast<quint64>(data[2]) << 8) | data[3];
+                offset = 4;
+            } else if (length == 127) {
+                if (buffer.size() < 10)
+                    return;
+                length = 0;
+                for (int i = 0; i < 8; ++i)
+                    length = (length << 8) | data[2 + i];
+                offset = 10;
+            }
+            QByteArray mask;
+            if (masked) {
+                if (buffer.size() < offset + 4)
+                    return;
+                mask = buffer.mid(offset, 4);
+                offset += 4;
+            }
+            if (static_cast<quint64>(buffer.size()) < static_cast<quint64>(offset) + length)
+                return;
+            QByteArray payload = buffer.mid(offset, static_cast<int>(length));
+            buffer.remove(0, offset + static_cast<int>(length));
+            if (masked) {
+                for (int i = 0; i < payload.size(); ++i)
+                    payload[i] = static_cast<char>(payload[i] ^ mask[i % 4]);
+            }
+            if (opcode == 0x1) {
+                const QJsonDocument document = QJsonDocument::fromJson(payload);
+                if (!document.isArray())
+                    continue;
+                const QJsonArray array = document.array();
+                received << array;
+                if (array.size() >= 2 && array.at(0).toString() == QLatin1String("EVENT")
+                    && array.at(1).isObject() && autoOk)
+                    sendOk(array.at(1).toObject().value(QStringLiteral("id")).toString(), true);
+            } else if (opcode == 0x8) {
+                sendFrame(socket, 0x8, payload);
+                socket->disconnectFromHost();
+            } else if (opcode == 0x9) {
+                sendFrame(socket, 0xA, payload);
+            }
+        }
+    }
+
+    void sendFrame(QTcpSocket *socket, unsigned char opcode, const QByteArray &payload) {
+        if (!socket || socket->state() != QAbstractSocket::ConnectedState)
+            return;
+        QByteArray frame;
+        frame += static_cast<char>(0x80 | opcode);
+        const int length = payload.size();
+        if (length < 126) {
+            frame += static_cast<char>(length);
+        } else if (length <= 0xFFFF) {
+            frame += static_cast<char>(126);
+            frame += static_cast<char>((length >> 8) & 0xFF);
+            frame += static_cast<char>(length & 0xFF);
+        } else {
+            frame += static_cast<char>(127);
+            const quint64 len = static_cast<quint64>(length);
+            for (int i = 7; i >= 0; --i)
+                frame += static_cast<char>((len >> (8 * i)) & 0xFF);
+        }
+        frame += payload;
+        socket->write(frame);
+        socket->flush();
+    }
+
+    QTcpServer m_server;
+    QList<QPointer<QTcpSocket>> m_sockets;
+    QHash<QTcpSocket *, QByteArray> m_buffers;
+    QHash<QTcpSocket *, bool> m_handshaken;
+};
+
+void typeText(QWindow *window, const QString &text) {
+    for (const QChar ch : text) {
+        const Qt::Key key = ch == QLatin1Char(' ') ? Qt::Key_Space : static_cast<Qt::Key>(ch.toUpper().unicode());
+        const QString value(ch);
+        QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier, value);
+        QCoreApplication::sendEvent(window, &press);
+        QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier, value);
+        QCoreApplication::sendEvent(window, &release);
+    }
+}
+
+void writeRelayConfig(const QString &directory, const QString &url) {
+    QDir().mkpath(directory);
+    const QJsonObject object{{QStringLiteral("relays"), QJsonArray{url}}};
+    write(directory + "/config.json", QJsonDocument(object).toJson(QJsonDocument::Indented));
+}
+
+struct CliResult {
+    int exitCode = -1;
+    QString out;
+    QString err;
+};
+
+QProcessEnvironment cliEnvironment(const QString &home, const QString &config, const QString &state) {
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove("QT_QPA_PLATFORM");
+    env.remove("DISPLAY");
+    env.remove("WAYLAND_DISPLAY");
+    env.remove("OMARCHY_LOOK_SCREENSHOT");
+    env.remove("QTNOSTR_DEMO");
+    env.insert("HOME", home);
+    env.insert("QTNOSTR_CONFIG_DIR", config);
+    env.insert("QTNOSTR_STATE_DIR", state);
+    return env;
+}
+
+CliResult runCli(const QStringList &arguments, const QString &home, const QString &config, const QString &state,
+                 int timeoutMs = 10000) {
+    QProcess process;
+    process.setProcessEnvironment(cliEnvironment(home, config, state));
+    process.start(QCoreApplication::applicationDirPath() + "/qtnostr", arguments);
+    if (!process.waitForStarted(5000)) {
+        return {-1, {}, QStringLiteral("did not start")};
+    }
+    if (!process.waitForFinished(timeoutMs)) {
+        process.kill();
+        process.waitForFinished();
+        return {-1, QString::fromUtf8(process.readAllStandardOutput()),
+                QString::fromUtf8(process.readAllStandardError()) + QStringLiteral(" (timed out)")};
+    }
+    return {process.exitStatus() == QProcess::NormalExit ? process.exitCode() : -1,
+            QString::fromUtf8(process.readAllStandardOutput()),
+            QString::fromUtf8(process.readAllStandardError())};
+}
+
+QStringList relayUrls(const QJsonArray &relays) {
+    QStringList urls;
+    for (const QJsonValue &value : relays)
+        urls << value.toObject().value(QStringLiteral("url")).toString();
+    return urls;
+}
+
+} // namespace
+
+class QtnostrTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase() { QQuickStyle::setStyle("Material"); }
+
+    void schnorrMatchesBip340Vectors() {
+        using namespace nostr;
+        const QString seckeyHex = "0000000000000000000000000000000000000000000000000000000000000003";
+        bool ok = false;
+        const QByteArray seckey = hexToBytes(seckeyHex, &ok);
+        QVERIFY(ok);
+        QByteArray pubkey;
+        QVERIFY(derivePubkey(seckey, &pubkey));
+        QCOMPARE(bytesToHex(pubkey).toUpper(), QString("F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9"));
+
+        const QByteArray msg = QByteArray(32, '\0');
+        const QByteArray aux(32, '\0');
+        QByteArray sig;
+        QVERIFY(signSchnorr(msg, seckey, &sig, aux));
+        QCOMPARE(bytesToHex(sig).toUpper(),
+                 QString("E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA8215"
+                         "25F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0"));
+        QVERIFY(verifySchnorr(msg, pubkey, sig));
+        QVERIFY(!verifySchnorr(QByteArray(32, '\1'), pubkey, sig));
+
+        // The second official vector, with a non-zero aux and message.
+        const QByteArray seckey2 = hexToBytes("B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF", &ok);
+        QVERIFY(ok);
+        QByteArray pubkey2;
+        QVERIFY(derivePubkey(seckey2, &pubkey2));
+        QCOMPARE(bytesToHex(pubkey2).toUpper(), QString("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659"));
+        QByteArray aux2(32, '\0');
+        aux2[31] = 1;
+        const QByteArray msg2 = hexToBytes("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89", &ok);
+        QByteArray sig2;
+        QVERIFY(signSchnorr(msg2, seckey2, &sig2, aux2));
+        QCOMPARE(bytesToHex(sig2).toUpper(),
+                 QString("6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE3341"
+                         "8906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A"));
+    }
+
+    void bech32RoundTripsNip19() {
+        using namespace nostr;
+        bool ok = false;
+        const QByteArray pubkey = hexToBytes("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d", &ok);
+        QVERIFY(ok);
+        const QString npub = encodeNpub(pubkey);
+        QCOMPARE(npub, QString("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"));
+        const Entity decoded = decodeBech32(npub);
+        QVERIFY(decoded.valid);
+        QCOMPARE(decoded.hrp, QString("npub"));
+        QCOMPARE(decoded.pubkey, pubkey);
+
+        const QByteArray eventId = QCryptographicHash::hash("hello", QCryptographicHash::Sha256);
+        const QString nevent = encodeNevent(eventId, {"wss://relay.damus.io"}, pubkey);
+        const Entity parsedEvent = parseInput(nevent);
+        QVERIFY(parsedEvent.valid);
+        QCOMPARE(parsedEvent.eventId, eventId);
+        QCOMPARE(parsedEvent.pubkey, pubkey);
+        QCOMPARE(parsedEvent.relays, QStringList{"wss://relay.damus.io"});
+
+        const QByteArray seckey = QByteArray(32, '\7');
+        const Entity secret = parseInput(encodeNsec(seckey));
+        QVERIFY(secret.valid);
+        QCOMPARE(secret.hrp, QString("nsec"));
+        QCOMPARE(secret.data, seckey);
+    }
+
+    void eventsSignAndVerify() {
+        using namespace nostr;
+        bool ok = false;
+        const QByteArray seckey = hexToBytes("67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d3eeea5f40ea0c5d4", &ok);
+        QVERIFY(ok);
+        const Event event = Event::createSigned(1, QString("hello \"nostr\" \n world"),
+                                                {{"t", "test"}}, seckey, 1700000000, &ok);
+        QVERIFY(ok);
+        QVERIFY(isValidEventId(event.id));
+        QVERIFY(event.verifyId());
+        QVERIFY(event.verifySignature());
+        QCOMPARE(event.serializeForId(),
+                 QString("[0,\"%1\",1700000000,1,[[\"t\",\"test\"]],\"hello \\\"nostr\\\" \\n world\"]")
+                     .arg(event.pubkey));
+
+        Event parsed = Event::fromJson(event.toJson(), &ok);
+        QVERIFY(ok);
+        QVERIFY(parsed.verifyId());
+        QVERIFY(parsed.verifySignature());
+
+        QJsonObject tampered = event.toJson();
+        tampered.insert("content", "tampered");
+        Event bad = Event::fromJson(tampered, &ok);
+        QVERIFY(ok);
+        QVERIFY(!bad.verifyId());
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.radius(), 0);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                         "theme_type = \"dark\"\n"
+                                                         "accent = \"#112233\"\n"
+                                                         "bg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\n"
+                                                         "color1 = \"#aa0000\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.accentForeground(), QColor("white"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeAsksHyprlandAgainOnlyWhenItReloads() {
+        // The fake Hyprland lives outside the theme directory, whose changes
+        // the Theme also follows.
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+
+        // Once on start, and once more when the event socket connects.
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
+        QTest::qWait(300);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        // Events arrive in pieces; only a whole configreloaded line counts.
+        hyprland->write("activewindow>>kitty,~\nconfigrel");
+        hyprland->flush();
+        QTest::qWait(100);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        hyprland->write("oaded>>\n");
+        QTRY_COMPARE(theme.radius(), 10);
+        QCOMPARE(lines(hypr.filePath("calls")), 3);
+    }
+
+    void themeReachesHyprlandOnceItListens() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 8);
+    }
+
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
+        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
+        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorSeesAFirstPick() {
+        // Before the first pick there is no ~/.config/omarchy to watch.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        Translator translator(dir.path() + "/omarchy/language", dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "ru\n"));
+        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
+                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
+        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
+        // An untranslated counted string falls back to English, with English rules.
+        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+    }
+
+    void englishCatalogListsEveryString() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when counted, as its English
+        // plural forms, and nothing else is.
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sources, &problems);
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        // A catalog may lack a string (it shows in English meanwhile), but what
+        // it has translates something in en.json, with the same placeholders,
+        // and a counted string has every form its language uses.
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QString code = file.completeBaseName();
+            const QJsonObject catalog = readCatalog(file.filePath());
+            if (catalog.isEmpty())
+                problems << code + ": not a JSON object, or empty";
+            // Some languages reach a form only at a million ("many" in French).
+            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
+            for (long long n = 0; n <= 1000; ++n)
+                categories << Translator::pluralCategory(code, n);
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QString where = code + ": " + it.key() + ": ";
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined()) {
+                    problems << where + "not in en.json";
+                } else if (source.isString()) {
+                    if (!it.value().isString() || it.value().toString().isEmpty())
+                        problems << where + "needs a translation";
+                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
+                        problems << where + "has other placeholders than the English";
+                } else {
+                    const QJsonObject forms = it.value().toObject();
+                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
+                    for (const QString &category : categories)
+                        if (forms.value(category).toString().isEmpty())
+                            problems << where + "needs its " + category + " form";
+                    // A form other than "other" may say its number in words.
+                    for (auto form = forms.begin(); form != forms.end(); ++form) {
+                        const QStringList has = placeholders(form.value().toString());
+                        QStringList needed = wanted;
+                        if (form.key() != "other")
+                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
+                        if (has != needed)
+                            problems << where + form.key() + " has other placeholders than the English";
+                    }
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void identityCanBeGeneratedImportedAndPersisted() {
+        QTemporaryDir dir;
+        const QString config = dir.path() + "/config", state = dir.path() + "/state";
+        QString pubkey, npub, nsec;
+        {
+            Backend backend(config, state);
+            QVERIFY(!backend.hasIdentity());
+            QVERIFY(backend.generateIdentity());
+            QVERIFY(backend.hasIdentity());
+            QVERIFY(backend.canPublish());
+            QVERIFY(!backend.readOnly());
+            pubkey = backend.pubkey();
+            npub = backend.npub();
+            nsec = backend.nsec();
+            QVERIFY(nostr::isValidHex(pubkey, 32));
+            QVERIFY(npub.startsWith("npub1"));
+            QVERIFY(nsec.startsWith("nsec1"));
+            QVERIFY(backend.displayName().startsWith("npub1"));
+            QVERIFY(backend.npubFor(pubkey).startsWith("npub1"));
+            QVERIFY(backend.noteFor(QString(64, QLatin1Char('a'))).startsWith("note1"));
+            QVERIFY(backend.noteFor("not an id").isEmpty());
+            backend.flushState();
+        }
+        const QFileDevice::Permissions identityPermissions = QFile::permissions(state + "/identity.json");
+        QVERIFY(identityPermissions.testFlag(QFileDevice::ReadOwner));
+        QVERIFY(identityPermissions.testFlag(QFileDevice::WriteOwner));
+        QVERIFY(!identityPermissions.testFlag(QFileDevice::ReadGroup));
+        QVERIFY(!identityPermissions.testFlag(QFileDevice::ReadOther));
+        {
+            Backend reloaded(config, state);
+            QVERIFY(reloaded.hasIdentity());
+            QCOMPARE(reloaded.pubkey(), pubkey);
+            QCOMPARE(reloaded.npub(), npub);
+            QCOMPARE(reloaded.nsec(), nsec);
+            reloaded.logout();
+            reloaded.flushState();
+            QVERIFY(!reloaded.hasIdentity());
+        }
+        {
+            Backend empty(config, state);
+            QVERIFY(!empty.hasIdentity());
+        }
+
+        QTemporaryDir other;
+        Backend readOnly(other.path() + "/config", other.path() + "/state");
+        const QByteArray key = keyOf('\x21');
+        QVERIFY(readOnly.importIdentity(nostr::encodeNpub(nostr::hexToBytes(pubkeyOf(key))).toUpper()));
+        QVERIFY(readOnly.hasIdentity());
+        QVERIFY(readOnly.readOnly());
+        QVERIFY(!readOnly.canPublish());
+        QVERIFY(readOnly.nsec().isEmpty());
+        QCOMPARE(readOnly.pubkey(), pubkeyOf(key));
+        QVERIFY(!readOnly.publishNote("hello"));
+        QVERIFY(!readOnly.error().isEmpty());
+        QVERIFY(!readOnly.importIdentity("not a key"));
+        QVERIFY(!readOnly.importIdentity(nostr::encodeNote(key)));
+        QVERIFY(readOnly.importIdentity(nostr::encodeNsec(key)));
+        QVERIFY(readOnly.canPublish());
+        QCOMPARE(readOnly.npub(), nostr::encodeNpub(nostr::hexToBytes(pubkeyOf(key))));
+    }
+
+    void identitySaveFailureIsShown() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/state", "not a directory"));
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        QVERIFY(backend.generateIdentity());
+        backend.flushState();
+        QVERIFY(backend.error().contains("Couldn't save"));
+    }
+
+    void relaySaveFailureIsShownAndReverted() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/config", "not a directory"));
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const int defaults = backend.relayCount();
+        QVERIFY(!backend.addRelay("relay.example.com"));
+        QVERIFY(backend.error().contains("Couldn't save"));
+        QCOMPARE(backend.relayCount(), defaults);
+        backend.clearError();
+        backend.removeRelay("wss://relay.damus.io");
+        QVERIFY(backend.error().contains("Couldn't save"));
+        bool kept = false;
+        for (const QVariant &entry : backend.relays())
+            kept = kept || entry.toMap().value("url").toString() == "wss://relay.damus.io";
+        QVERIFY(kept);
+    }
+
+    void relaysAreValidatedAndSaved() {
+        QTemporaryDir dir;
+        const QString config = dir.path() + "/config", state = dir.path() + "/state";
+        {
+            Backend backend(config, state);
+            const int defaults = backend.relayCount();
+            QVERIFY(defaults >= 3);
+            QVERIFY(backend.addRelay("relay.example.com"));
+            QCOMPARE(backend.relayCount(), defaults + 1);
+            bool found = false;
+            for (const QVariant &entry : backend.relays())
+                found = found || entry.toMap().value("url").toString() == "wss://relay.example.com";
+            QVERIFY(found);
+            QVERIFY(!backend.addRelay("wss://relay.example.com"));
+            QVERIFY(backend.error().contains("already"));
+            QVERIFY(!backend.addRelay("https://relay.example.com"));
+            QVERIFY(!backend.addRelay("wss://"));
+            QVERIFY(!backend.addRelay("wss://relay.example.com/path"));
+            QVERIFY(!backend.addRelay("  "));
+            backend.removeRelay("wss://relay.example.com");
+            QCOMPARE(backend.relayCount(), defaults);
+            QVERIFY(backend.addRelay("relay.example.com"));
+        }
+        Backend reloaded(config, state);
+        bool found = false;
+        for (const QVariant &entry : reloaded.relays())
+            found = found || entry.toMap().value("url").toString() == "wss://relay.example.com";
+        QVERIFY(found);
+    }
+
+    void feedFiltersByFollowsAndProfiles() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray me = keyOf('\x10'), alice = keyOf('\x21'), bob = keyOf('\x32');
+        QVERIFY(backend.importIdentity(nostr::encodeNsec(me)));
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        const Event contacts = Event::createSigned(
+            3, QString(), {{QStringLiteral("p"), pubkeyOf(alice)}}, me, 2000);
+        backend.ingestEvent(contacts.toJson());
+        const Event aliceNote = Event::createSigned(1, "from alice", {}, alice, 3000);
+        const Event bobNote = Event::createSigned(1, "from bob", {}, bob, 4000);
+        backend.ingestEvent(aliceNote.toJson());
+        backend.ingestEvent(bobNote.toJson());
+        QCOMPARE(backend.noteCount(), 1);
+        QCOMPARE(backend.selectedNote().value("content").toString(), QString("from alice"));
+        QCOMPARE(backend.selectedNote().value("author").toString(), QString("Alice"));
+        QVERIFY(backend.selectedFollowing());
+
+        // A tampered event is rejected.
+        QJsonObject tampered = bobNote.toJson();
+        tampered.insert("content", "from bob, altered");
+        backend.ingestEvent(tampered);
+        QCOMPARE(backend.noteCount(), 1);
+
+        backend.browsePublic();
+        QCOMPARE(backend.noteCount(), 2);
+        QCOMPARE(backend.notes().first().toMap().value("content").toString(), QString("from bob"));
+        backend.leavePublic();
+        QCOMPARE(backend.noteCount(), 1);
+
+        // A newer contact list from the relays replaces the old one.
+        const Event unfollow = Event::createSigned(3, QString(), {}, me, 5000);
+        backend.ingestEvent(unfollow.toJson());
+        QVERIFY(!backend.selectedFollowing());
+        QCOMPARE(backend.noteCount(), 2);
+    }
+
+    void publishesNotesAndFollowsOverARelay() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        QVERIFY(backend.generateIdentity());
+        // The identity subscription (contact list and profile) and the feed
+        // subscription must both stay open.
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("identity-")));
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("feed-")));
+        // Only the feed's EOSE ends the loading state; profile metadata EOSE
+        // does not.
+        QVERIFY(backend.loading());
+        relay.sendEose(relay.requestIdStartingWith(QStringLiteral("identity-")));
+        QVERIFY(backend.loading());
+        relay.sendEose(relay.requestIdStartingWith(QStringLiteral("feed-")));
+        QTRY_VERIFY(!backend.loading());
+        QSignalSpy publishSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote("hello nostr"));
+        QVERIFY(backend.publishing());
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy.count(), 1, 5000);
+        QCOMPARE(publishSpy.first().at(0).toBool(), true);
+        QVERIFY(!backend.publishing());
+        QCOMPARE(backend.noteCount(), 1);
+        QCOMPARE(backend.selectedNote().value("content").toString(), QString("hello nostr"));
+
+        const QJsonObject published = relay.eventOfKind(1);
+        QVERIFY(!published.isEmpty());
+        QCOMPARE(published.value("content").toString(), QString("hello nostr"));
+        bool ok = false;
+        const Event event = Event::fromJson(published, &ok);
+        QVERIFY(ok);
+        QVERIFY(event.verifyId());
+        QVERIFY(event.verifySignature());
+        QCOMPARE(event.pubkey, backend.pubkey());
+
+        // An author's profile and note arrive from the relay.
+        const QByteArray alice = keyOf('\x21');
+        relay.sendText(QString::fromUtf8(QJsonDocument(QJsonArray{"EVENT", "sub", profileEvent(alice, "Alice", 1000)})
+                                             .toJson(QJsonDocument::Compact)));
+        relay.sendText(QString::fromUtf8(QJsonDocument(QJsonArray{"EVENT", "sub", Event::createSigned(1, "note from alice", {}, alice, 1001).toJson()})
+                                             .toJson(QJsonDocument::Compact)));
+        QTRY_COMPARE(backend.noteCount(), 2);
+        backend.selectIndex(1);
+        QCOMPARE(backend.selectedNote().value("author").toString(), QString("Alice"));
+        QCOMPARE(backend.selectedNote().value("content").toString(), QString("note from alice"));
+
+        QSignalSpy followSpy(&backend, &Backend::followFinished);
+        backend.toggleFollow();
+        QTRY_COMPARE_WITH_TIMEOUT(followSpy.count(), 1, 5000);
+        QCOMPARE(followSpy.first().at(0).toBool(), true);
+        QVERIFY(backend.isFollowing(pubkeyOf(alice)));
+        const QJsonObject contactList = relay.eventOfKind(3);
+        QVERIFY(!contactList.isEmpty());
+        const Event contacts = Event::fromJson(contactList, &ok);
+        QVERIFY(ok);
+        QVERIFY(contacts.verifySignature());
+        bool followsAlice = false;
+        for (const QStringList &tag : contacts.tags)
+            followsAlice = followsAlice || (tag.size() >= 2 && tag.first() == "p" && tag.at(1) == pubkeyOf(alice));
+        QVERIFY(followsAlice);
+
+        backend.toggleFollow();
+        QTRY_COMPARE_WITH_TIMEOUT(followSpy.count(), 2, 5000);
+        QCOMPARE(followSpy.at(1).at(0).toBool(), true);
+        QVERIFY(!backend.isFollowing(pubkeyOf(alice)));
+        const Event unfollowed = Event::fromJson(relay.eventOfKind(3), &ok);
+        QVERIFY(ok);
+        for (const QStringList &tag : unfollowed.tags)
+            QVERIFY(!(tag.size() >= 2 && tag.first() == "p" && tag.at(1) == pubkeyOf(alice)));
+    }
+
+    void publishRejectionIsShown() {
+        FakeRelay relay;
+        relay.autoOk = false;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QVERIFY(backend.generateIdentity());
+        // The identity subscription (contact list and profile) and the feed
+        // subscription must both stay open.
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("identity-")));
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("feed-")));
+        // Only the feed's EOSE ends the loading state; profile metadata EOSE
+        // does not.
+        QVERIFY(backend.loading());
+        relay.sendEose(relay.requestIdStartingWith(QStringLiteral("identity-")));
+        QVERIFY(backend.loading());
+        relay.sendEose(relay.requestIdStartingWith(QStringLiteral("feed-")));
+        QTRY_VERIFY(!backend.loading());
+        QSignalSpy publishSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote("will be refused"));
+        QTRY_VERIFY(!relay.eventOfKind(1).isEmpty());
+        const QString id = relay.eventOfKind(1).value("id").toString();
+        relay.sendOk(id, false, "blocked: no thanks");
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy.count(), 1, 5000);
+        QCOMPARE(publishSpy.first().at(0).toBool(), false);
+        QVERIFY(publishSpy.first().at(1).toString().contains("blocked"));
+        QVERIFY(backend.error().contains("blocked"));
+        QCOMPARE(backend.noteCount(), 0);
+    }
+
+    void cliCommandsNeedNoDisplay() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString config = dir.path() + "/config";
+        const QString state = dir.path() + "/state";
+        QVERIFY(QDir().mkpath(home));
+
+        CliResult result = runCli({"--version"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QVERIFY(result.out.contains("qtnostr 0.1.0"));
+
+        result = runCli({"--help"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QVERIFY(result.out.contains("identity show"));
+        QVERIFY(result.out.contains("post <text>"));
+
+        result = runCli({"identity", "show", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QJsonObject identity = QJsonDocument::fromJson(result.out.toUtf8()).object();
+        QCOMPARE(identity.value("hasIdentity").toBool(), false);
+        QVERIFY(!identity.contains("nsec"));
+
+        result = runCli({"post", "hello", "--json"}, home, config, state);
+        QCOMPARE(result.exitCode, 1);
+        QVERIFY(result.err.contains("identity"));
+
+        result = runCli({"identity", "generate", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        identity = QJsonDocument::fromJson(result.out.toUtf8()).object();
+        QCOMPARE(identity.value("hasIdentity").toBool(), true);
+        QVERIFY(nostr::isValidHex(identity.value("pubkey").toString(), 32));
+        QVERIFY(identity.value("npub").toString().startsWith("npub1"));
+        QVERIFY(!identity.contains("nsec"));
+        const QString firstPubkey = identity.value("pubkey").toString();
+
+        result = runCli({"identity", "generate", "--json"}, home, config, state);
+        QCOMPARE(result.exitCode, 1);
+        QVERIFY(result.err.contains("--force"));
+
+        result = runCli({"identity", "generate", "--force", "--json", "--secret"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        identity = QJsonDocument::fromJson(result.out.toUtf8()).object();
+        QVERIFY(identity.value("pubkey").toString() != firstPubkey);
+        QVERIFY(identity.value("nsec").toString().startsWith("nsec1"));
+
+        const QString aliceNpub = nostr::encodeNpub(nostr::hexToBytes(pubkeyOf(keyOf('\x21'))));
+        result = runCli({"identity", "import", aliceNpub, "--force", "--json", "--secret"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        identity = QJsonDocument::fromJson(result.out.toUtf8()).object();
+        QCOMPARE(identity.value("readOnly").toBool(), true);
+        QCOMPARE(identity.value("canPublish").toBool(), false);
+        QVERIFY(!identity.contains("nsec"));
+
+        result = runCli({"relays", "list", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QStringList urls = relayUrls(QJsonDocument::fromJson(result.out.toUtf8()).array());
+        QVERIFY(urls.size() >= 3);
+
+        result = runCli({"relays", "add", "relay.example.com", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QVERIFY(relayUrls(QJsonDocument::fromJson(result.out.toUtf8()).object().value("relays").toArray())
+                    .contains("wss://relay.example.com"));
+
+        result = runCli({"relays", "remove", "wss://relay.example.com", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QVERIFY(!relayUrls(QJsonDocument::fromJson(result.out.toUtf8()).object().value("relays").toArray())
+                     .contains("wss://relay.example.com"));
+
+        result = runCli({"relays", "remove", "wss://relay.example.com", "--json"}, home, config, state);
+        QCOMPARE(result.exitCode, 1);
+        QVERIFY(result.err.contains("not in the list"));
+
+        result = runCli({"identity", "logout"}, home, config, state);
+        QCOMPARE(result.exitCode, 1);
+        QVERIFY(result.err.contains("--force"));
+        result = runCli({"identity", "logout", "--force", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        QCOMPARE(QJsonDocument::fromJson(result.out.toUtf8()).object().value("hasIdentity").toBool(), false);
+
+        result = runCli({"skill", "install", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+        const QString installed = QJsonDocument::fromJson(result.out.toUtf8()).object().value("installed").toString();
+        QCOMPARE(installed, home + "/.agents/skills/qtnostr/SKILL.md");
+        QFile skill(installed);
+        QVERIFY(skill.open(QIODevice::ReadOnly));
+        QVERIFY(skill.readAll().contains("qtnostr post"));
+
+        result = runCli({"nonsense"}, home, config, state);
+        QCOMPARE(result.exitCode, 1);
+        QVERIFY(result.err.contains("Unknown command"));
+    }
+
+    void cliPublishesThroughARelay() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString config = dir.path() + "/config";
+        const QString state = dir.path() + "/state";
+        QVERIFY(QDir().mkpath(home));
+        writeRelayConfig(config, relay.url());
+        CliResult result = runCli({"identity", "generate", "--json"}, home, config, state);
+        QVERIFY2(result.exitCode == 0, qPrintable(result.err));
+
+        QProcess process;
+        process.setProcessEnvironment(cliEnvironment(home, config, state));
+        process.start(QCoreApplication::applicationDirPath() + "/qtnostr", {"post", "from the cli", "--json"});
+        QVERIFY(process.waitForStarted(5000));
+        QTRY_COMPARE_WITH_TIMEOUT(process.state(), QProcess::NotRunning, 12000);
+        const QString err = QString::fromUtf8(process.readAllStandardError());
+        QVERIFY2(process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0, qPrintable(err));
+        const QJsonObject posted = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+        QCOMPARE(posted.value("ok").toBool(), true);
+        QVERIFY(posted.value("note").toString().startsWith("note1"));
+        const QJsonObject published = relay.eventOfKind(1);
+        QVERIFY(!published.isEmpty());
+        QCOMPARE(published.value("content").toString(), QString("from the cli"));
+        QCOMPARE(published.value("id").toString(), posted.value("id").toString());
+        bool ok = false;
+        const Event event = Event::fromJson(published, &ok);
+        QVERIFY(ok);
+        QVERIFY(event.verifyId());
+        QVERIFY(event.verifySignature());
+    }
+
+    void windowReadsWritesAndAsksBeforeDiscarding() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        // No relays, so the window test never touches the network.
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        backend.ingestEvent(Event::createSigned(1, "first note", {}, alice, 2000).toJson());
+        backend.ingestEvent(profileEvent(bob, "Bob", 1000));
+        backend.ingestEvent(Event::createSigned(1, "second note", {}, bob, 3000).toJson());
+        QCOMPARE(backend.noteCount(), 2);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // The list shows the notes, newest first, and the keys move through it.
+        auto *list = window->findChild<QQuickItem *>("noteList");
+        QVERIFY(list);
+        QCOMPARE(list->property("count").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_Home);
+        QCOMPARE(backend.selectedIndex(), 0);
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(backend.selectedIndex(), 1);
+        QTest::keyClick(window, Qt::Key_Up);
+        QCOMPARE(backend.selectedIndex(), 0);
+
+        // Return reads full screen; Escape comes back.
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(window->property("mode").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("mode").toInt(), 0);
+
+        // Help opens and closes on Escape.
+        auto *help = window->findChild<QObject *>("help");
+        QVERIFY(help);
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(help->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        // Without an identity, Space goes to the identity dialog.
+        auto *identityDialog = window->findChild<QObject *>("identityDialog");
+        QVERIFY(identityDialog);
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_VERIFY(identityDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!identityDialog->property("visible").toBool());
+
+        // With an identity, Space opens the editor and the field takes the keys.
+        QVERIFY(backend.generateIdentity());
+        auto *composeDialog = window->findChild<QObject *>("composeDialog");
+        auto *discardDialog = window->findChild<QObject *>("discardDialog");
+        auto *composeField = window->findChild<QQuickItem *>("composeField");
+        QVERIFY(composeDialog);
+        QVERIFY(discardDialog);
+        QVERIFY(composeField);
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        QTRY_VERIFY(composeField->hasActiveFocus());
+        typeText(window, QStringLiteral("Draft note"));
+        QTRY_COMPARE(composeField->property("text").toString(), QString("Draft note"));
+
+        // Closing the window asks before throwing the draft away too.
+        window->close();
+        QTRY_VERIFY(discardDialog->property("opened").toBool());
+        QTRY_VERIFY(!composeDialog->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        QCOMPARE(composeField->property("text").toString(), QString("Draft note"));
+
+        // Escape asks before throwing the draft away; dismissing keeps it.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(discardDialog->property("opened").toBool());
+        QVERIFY(!composeDialog->property("opened").toBool());
+        QTRY_VERIFY(!composeDialog->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        QCOMPARE(composeField->property("text").toString(), QString("Draft note"));
+
+        // Cancel asks again, and Discard clears it and closes the editor.
+        auto *cancel = window->findChild<QObject *>("cancelComposeButton");
+        QVERIFY(cancel);
+        QMetaObject::invokeMethod(cancel, "clicked");
+        QTRY_VERIFY(discardDialog->property("opened").toBool());
+        QTRY_VERIFY(!composeDialog->property("visible").toBool());
+        auto *discard = window->findChild<QObject *>("discardButton");
+        QVERIFY(discard);
+        QMetaObject::invokeMethod(discard, "clicked");
+        QTRY_VERIFY(!discardDialog->property("visible").toBool());
+        QVERIFY(!composeDialog->property("opened").toBool());
+        QTRY_COMPARE(composeField->property("text").toString(), QString());
+
+        // Relays dialog opens on R and closes on Escape.
+        auto *relaysDialog = window->findChild<QObject *>("relaysDialog");
+        QVERIFY(relaysDialog);
+        QTest::keyClick(window, 'R');
+        QTRY_VERIFY(relaysDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!relaysDialog->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+};
+
+QTEST_MAIN(QtnostrTests)
+#include "qtnostr_tests.moc"

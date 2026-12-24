@@ -1,0 +1,78 @@
+# Qtnostr
+
+![Qtnostr showing a feed of notes beside the selected note](screenshot.png)
+
+Read and write Nostr notes from the keyboard. Qtnostr is a small Omarchy desktop app: one window, one timeline, no mouse required.
+
+## What it does
+
+- **Read** the notes from the people you follow, or the public timeline, with relays fetched in the background. The feed is on the left and the selected note is on the right; Enter reads it full screen.
+- **Write** a note, publish it to your relays, and see the relay's `OK` or the rejection message in the window. A note that isn't accepted stays in the editor.
+- **Identity**: generate a new key or import an `nsec`, `npub`, hex key, or `nprofile`. An `npub` gives a read-only identity. The secret key is stored only on this computer, in a file only you can read, and is never sent anywhere except as part of the signatures you publish.
+- **Follow** authors from the selected note (NIP-02 contact list), and switch between your feed and the public timeline.
+- **Relays**: manage the list in the window; Qtnostr reconnects with backoff and shows each relay's state.
+- **Protocol**: NIP-01 events, kind 0 profiles, kind 1 notes, kind 3 contact lists, NIP-19 `npub`/`nsec`/`note`/`nevent`/`nprofile`, and NIP-20 command results. Signing is BIP-340 Schnorr over secp256k1, implemented in the app so no external crypto library is needed; WebSockets run over Qt Network's `QSslSocket`, so QtWebSockets isn't needed either.
+- **Omarchy**: follows the live theme, light or dark, window rounding, and language, including right-to-left layouts. The window and dialogs are keyboard-first.
+
+## Build and install
+
+```bash
+bin/build
+bin/test
+cmake --install build --prefix ~/.local
+```
+
+Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6's base, declarative, and SVG modules; the tests also use Qt Test.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| `Space` / `N` | Write a new note |
+| `Up` / `Down` / `K` / `J` | Move through the notes |
+| `Home` / `End` | Jump to the first or last note |
+| `Return` | Read the selected note full screen, or go back |
+| `F` | Follow or unfollow the author |
+| `T` | Switch between your feed and the public timeline |
+| `C` | Copy the selected note's text |
+| `R` | Manage relays |
+| `I` | Identity and keys |
+| `Ctrl+Return` | Publish the note from the editor |
+| `Esc` | Close a dialog, dismiss an error, or leave full-screen reading |
+| `?` | Show or hide the shortcuts |
+| `Q` | Quit (asks first while a note is publishing) |
+
+In the editor, `Esc` or Cancel asks before discarding a draft; dismissing that question keeps the draft. The identity dialog asks before replacing or logging out of an identity, and the quit dialog warns while a note is still being published.
+
+## Command line
+
+Commands that touch identity, relays, or publishing need no display and can print JSON with `--json`. They exit 0 on success, or 1 with the error on stderr.
+
+```bash
+qtnostr identity show --json
+qtnostr identity generate --json            # --force to replace an existing identity
+qtnostr identity import nsec1… --json --force
+qtnostr identity logout --force --json
+qtnostr relays list --json
+qtnostr relays add relay.example.com --json
+qtnostr relays remove wss://relay.example.com --json
+qtnostr post "Hello Nostr" --json
+qtnostr skill install --json                 # ~/.agents/skills/qtnostr/SKILL.md
+qtnostr --help
+qtnostr --version
+```
+
+`qtnostr` with no arguments, or `qtnostr open`, starts the window. `--secret` adds the `nsec` to `identity show`/`generate`/`import` output only when asked for. `QTNOSTR_CONFIG_DIR` and `QTNOSTR_STATE_DIR` point the app or CLI at another config and state directory; `QTNOSTR_DEMO=1` shows sample notes in a temporary directory for screenshots and offline demos.
+
+## Where it keeps things
+
+- `~/.config/qtnostr/config.json` — relay addresses.
+- `~/.local/share/qtnostr/identity.json` — your public key and, for a writable identity, the `nsec` in hex. It is created with mode `0600`.
+- `~/.local/share/qtnostr/contacts.json` — cached contact lists.
+- `~/.local/share/qtnostr/cache.json` — cached notes and profiles.
+
+All saves are atomic (`QSaveFile`), and a failed save is reported in the window instead of silently losing the change.
+
+## License
+
+MIT. Qtnostr is built on the Omarchy app template and Qt's theme watcher by David Heinemeier Hansson.

@@ -1,0 +1,1194 @@
+#include "backend.h"
+
+#include <QClipboard>
+#include <QDateTime>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QUrl>
+#include <algorithm>
+
+namespace {
+
+constexpr int kNoteKind = 1;
+constexpr int kProfileKind = 0;
+constexpr int kContactsKind = 3;
+constexpr int kPublicFeedLimit = 100;
+constexpr int kContactFetchLimit = 5;
+constexpr int kMaxEvents = 2000;
+constexpr int kPublishTimeoutMs = 12000;
+constexpr int kContactTimeoutMs = 12000;
+constexpr int kLoadingTimeoutMs = 15000;
+
+const QStringList kDefaultRelays{
+    QStringLiteral("wss://relay.damus.io"),
+    QStringLiteral("wss://nos.lol"),
+    QStringLiteral("wss://relay.primal.net"),
+};
+
+QString statePath(const QString &directory, const QString &name) {
+    return directory + QLatin1Char('/') + name;
+}
+
+QJsonArray tagsToJson(const QList<QStringList> &tags) {
+    QJsonArray array;
+    for (const QStringList &tag : tags) {
+        QJsonArray inner;
+        for (const QString &value : tag)
+            inner.append(value);
+        array.append(inner);
+    }
+    return array;
+}
+
+QList<QStringList> tagsFromJson(const QJsonValue &value) {
+    QList<QStringList> tags;
+    for (const QJsonValue &entry : value.toArray()) {
+        QStringList tag;
+        for (const QJsonValue &item : entry.toArray())
+            tag << item.toString();
+        if (!tag.isEmpty())
+            tags << tag;
+    }
+    return tags;
+}
+
+} // namespace
+
+Backend::Backend(const QString &configDirectory, const QString &stateDirectory, QObject *parent)
+    : QObject(parent),
+      m_configDirectory(configDirectory.isEmpty()
+                            ? QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation)
+                            : configDirectory),
+      m_stateDirectory(stateDirectory.isEmpty()
+                           ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                           : stateDirectory) {
+    m_stateSaveTimer.setSingleShot(true);
+    m_stateSaveTimer.setInterval(120);
+    connect(&m_stateSaveTimer, &QTimer::timeout, this, &Backend::saveStateNow);
+
+    m_loadingTimer.setSingleShot(true);
+    m_loadingTimer.setInterval(kLoadingTimeoutMs);
+    connect(&m_loadingTimer, &QTimer::timeout, this, [this] { setLoading(false); });
+
+    m_metaTimer.setSingleShot(true);
+    m_metaTimer.setInterval(250);
+    connect(&m_metaTimer, &QTimer::timeout, this, &Backend::requestUnknownProfiles);
+
+    m_flashTimer.setSingleShot(true);
+    m_flashTimer.setInterval(4500);
+    connect(&m_flashTimer, &QTimer::timeout, this, [this] {
+        m_flash = Flash::None;
+        m_flashArgument.clear();
+        emit statusChanged();
+    });
+
+    m_publishTimer.setSingleShot(true);
+    m_publishTimer.setInterval(kPublishTimeoutMs);
+    connect(&m_publishTimer, &QTimer::timeout, this, &Backend::handlePublishTimeout);
+
+    m_contactTimer.setSingleShot(true);
+    m_contactTimer.setInterval(kContactTimeoutMs);
+    connect(&m_contactTimer, &QTimer::timeout, this, &Backend::handleContactTimeout);
+
+    connect(&m_pool, &RelayPool::eventReceived, this, [this](const QJsonObject &object) {
+        handleEventObject(object);
+    });
+    connect(&m_pool, &RelayPool::eoseReceived, this, [this](const QString &subscriptionId) {
+        if (subscriptionId == m_feedSubId)
+            setLoading(false);
+    });
+    connect(&m_pool, &RelayPool::okReceived, this, &Backend::handleOk);
+    connect(&m_pool, &RelayPool::statesChanged, this, [this] {
+        if (m_started && connectedRelays() > 0)
+            setLoading(false);
+        emit relaysChanged();
+    });
+    connect(&m_pool, &RelayPool::noticeReceived, this, [this](const QString &, const QString &message) {
+        if (!message.isEmpty())
+            setError(message);
+    });
+
+    loadConfig();
+    loadState();
+}
+
+Backend::~Backend() {
+    flushState();
+}
+
+void Backend::start() {
+    if (m_started)
+        return;
+    m_started = true;
+    m_pool.start();
+    if (m_publicMode) {
+        subscribePublic();
+    } else if (hasIdentity()) {
+        subscribeIdentity();
+    } else {
+        subscribePublic();
+    }
+}
+
+void Backend::flushState() {
+    if (m_stateDirty)
+        saveStateNow();
+}
+
+void Backend::retranslate() {
+    emit statusChanged();
+    if (!m_error.isEmpty())
+        emit errorChanged();
+    rebuildFeed();
+}
+
+// --- Identity and config ----------------------------------------------------
+
+void Backend::loadConfig() {
+    QFile file(statePath(m_configDirectory, QStringLiteral("config.json")));
+    QStringList relays = kDefaultRelays;
+    if (file.open(QIODevice::ReadOnly)) {
+        const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+        const QJsonArray relayArray = object.value(QStringLiteral("relays")).toArray();
+        if (object.value(QStringLiteral("relays")).isArray()) {
+            relays.clear();
+            for (const QJsonValue &value : relayArray) {
+                const QString raw = value.toString();
+                QUrl normalized;
+                if (RelayPool::normalizeRelayUrl(raw, &normalized).isEmpty()
+                    && !relays.contains(normalized.toString()))
+                    relays << normalized.toString();
+            }
+        }
+    }
+    m_pool.setRelays(relays);
+}
+
+bool Backend::saveConfig() {
+    const QString path = statePath(m_configDirectory, QStringLiteral("config.json"));
+    if (!QDir().mkpath(m_configDirectory)) {
+        setError(tr("Couldn't save to %1.").arg(m_configDirectory));
+        return false;
+    }
+    QJsonObject object;
+    QJsonArray relayArray;
+    for (const QString &relay : m_pool.relays())
+        relayArray.append(relay);
+    object.insert(QStringLiteral("relays"), relayArray);
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(object).toJson(QJsonDocument::Indented)) < 0
+        || !file.commit()) {
+        setError(tr("Couldn't save to %1.").arg(path));
+        return false;
+    }
+    return true;
+}
+
+void Backend::loadState() {
+    QFile identityFile(statePath(m_stateDirectory, QStringLiteral("identity.json")));
+    if (identityFile.open(QIODevice::ReadOnly)) {
+        const QJsonObject object = QJsonDocument::fromJson(identityFile.readAll()).object();
+        const QString pubkey = object.value(QStringLiteral("pubkey")).toString().toLower();
+        const QString secretHex = object.value(QStringLiteral("seckey")).toString();
+        const QByteArray secret = nostr::hexToBytes(secretHex);
+        QByteArray derived;
+        if (nostr::isValidPubkey(pubkey)
+            && (secret.isEmpty()
+                || (nostr::derivePubkey(secret, &derived) && nostr::bytesToHex(derived) == pubkey))) {
+            m_pubkey = pubkey;
+            m_secret = secret;
+        }
+    }
+    QFile contactsFile(statePath(m_stateDirectory, QStringLiteral("contacts.json")));
+    if (contactsFile.open(QIODevice::ReadOnly)) {
+        const QJsonObject object = QJsonDocument::fromJson(contactsFile.readAll()).object();
+        for (auto it = object.begin(); it != object.end(); ++it) {
+            const QJsonObject entry = it.value().toObject();
+            ContactState state;
+            state.createdAt = static_cast<qint64>(entry.value(QStringLiteral("created_at")).toDouble());
+            state.content = entry.value(QStringLiteral("content")).toString();
+            state.tags = tagsFromJson(entry.value(QStringLiteral("tags")));
+            m_contacts.insert(it.key(), state);
+        }
+    }
+    QFile cacheFile(statePath(m_stateDirectory, QStringLiteral("cache.json")));
+    if (cacheFile.open(QIODevice::ReadOnly)) {
+        const QJsonObject object = QJsonDocument::fromJson(cacheFile.readAll()).object();
+        for (const QJsonValue &value : object.value(QStringLiteral("profiles")).toArray()) {
+            const QJsonObject profile = value.toObject();
+            const QString pubkey = profile.value(QStringLiteral("pubkey")).toString().toLower();
+            if (!nostr::isValidPubkey(pubkey))
+                continue;
+            Profile entry;
+            entry.updatedAt = static_cast<qint64>(profile.value(QStringLiteral("updated_at")).toDouble());
+            entry.name = profile.value(QStringLiteral("name")).toString();
+            entry.displayName = profile.value(QStringLiteral("display_name")).toString();
+            entry.about = profile.value(QStringLiteral("about")).toString();
+            entry.picture = profile.value(QStringLiteral("picture")).toString();
+            entry.nip05 = profile.value(QStringLiteral("nip05")).toString();
+            entry.website = profile.value(QStringLiteral("website")).toString();
+            m_profiles.insert(pubkey, entry);
+        }
+        for (const QJsonValue &value : object.value(QStringLiteral("events")).toArray()) {
+            bool ok = false;
+            const nostr::Event event = nostr::Event::fromJson(value.toObject(), &ok);
+            if (ok && event.verifyId())
+                m_events.insert(event.id, event);
+        }
+    }
+    loadContactsFor(m_pubkey);
+}
+
+void Backend::saveStateNow() {
+    m_stateSaveTimer.stop();
+    m_stateDirty = false;
+    if (!QDir().mkpath(m_stateDirectory)) {
+        setError(tr("Couldn't save to %1.").arg(m_stateDirectory));
+        return;
+    }
+    const auto writeFile = [this](const QString &path, const QByteArray &contents) {
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(contents) < 0 || !file.commit()) {
+            setError(tr("Couldn't save to %1.").arg(path));
+            return false;
+        }
+        return true;
+    };
+
+    if (hasIdentity()) {
+        QJsonObject object;
+        object.insert(QStringLiteral("pubkey"), m_pubkey);
+        if (!m_secret.isEmpty())
+            object.insert(QStringLiteral("seckey"), nostr::bytesToHex(m_secret));
+        const QString path = statePath(m_stateDirectory, QStringLiteral("identity.json"));
+        if (writeFile(path, QJsonDocument(object).toJson(QJsonDocument::Indented)) && !m_secret.isEmpty()) {
+            // The identity file holds the secret key, so only its owner may read it.
+            QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
+    } else {
+        QFile::remove(statePath(m_stateDirectory, QStringLiteral("identity.json")));
+    }
+
+    QJsonObject contactsObject;
+    for (auto it = m_contacts.begin(); it != m_contacts.end(); ++it) {
+        const ContactState &state = it.value();
+        QJsonObject entry;
+        entry.insert(QStringLiteral("created_at"), state.createdAt);
+        entry.insert(QStringLiteral("content"), state.content);
+        entry.insert(QStringLiteral("tags"), tagsToJson(state.tags));
+        contactsObject.insert(it.key(), entry);
+    }
+    writeFile(statePath(m_stateDirectory, QStringLiteral("contacts.json")),
+              QJsonDocument(contactsObject).toJson(QJsonDocument::Indented));
+
+    QList<nostr::Event> events = m_events.values();
+    std::sort(events.begin(), events.end(), [](const nostr::Event &a, const nostr::Event &b) {
+        return a.createdAt > b.createdAt;
+    });
+    QJsonArray eventArray;
+    for (const nostr::Event &event : events) {
+        if (eventArray.size() >= kMaxEvents)
+            break;
+        eventArray.append(event.toJson());
+    }
+    QJsonArray profileArray;
+    for (auto it = m_profiles.begin(); it != m_profiles.end(); ++it) {
+        QJsonObject entry;
+        entry.insert(QStringLiteral("pubkey"), it.key());
+        entry.insert(QStringLiteral("updated_at"), it.value().updatedAt);
+        entry.insert(QStringLiteral("name"), it.value().name);
+        entry.insert(QStringLiteral("display_name"), it.value().displayName);
+        entry.insert(QStringLiteral("about"), it.value().about);
+        entry.insert(QStringLiteral("picture"), it.value().picture);
+        entry.insert(QStringLiteral("nip05"), it.value().nip05);
+        entry.insert(QStringLiteral("website"), it.value().website);
+        profileArray.append(entry);
+    }
+    QJsonObject cache;
+    cache.insert(QStringLiteral("events"), eventArray);
+    cache.insert(QStringLiteral("profiles"), profileArray);
+    writeFile(statePath(m_stateDirectory, QStringLiteral("cache.json")),
+              QJsonDocument(cache).toJson(QJsonDocument::Indented));
+    saveConfig();
+}
+
+void Backend::scheduleStateSave() {
+    m_stateDirty = true;
+    m_stateSaveTimer.start();
+}
+
+void Backend::loadContactsFor(const QString &pubkey) {
+    m_contactTags.clear();
+    m_contactContent.clear();
+    m_contactCreatedAt = 0;
+    m_follows.clear();
+    if (pubkey.isEmpty())
+        return;
+    const auto it = m_contacts.constFind(pubkey);
+    if (it != m_contacts.constEnd())
+        applyContactState(it->tags, it->content, it->createdAt);
+}
+
+void Backend::storeContactsFor(const QString &pubkey, const ContactState &state) {
+    m_contacts.insert(pubkey, state);
+    scheduleStateSave();
+}
+
+void Backend::applyContactState(const QList<QStringList> &tags, const QString &content, qint64 createdAt) {
+    m_contactTags = tags;
+    m_contactContent = content;
+    m_contactCreatedAt = createdAt;
+    m_follows.clear();
+    for (const QStringList &tag : tags) {
+        if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+            m_follows.insert(tag.at(1).toLower());
+    }
+    if (!m_pubkey.isEmpty())
+        storeContactsFor(m_pubkey, ContactState{createdAt, content, tags});
+}
+
+// --- Identity actions -------------------------------------------------------
+
+QString Backend::npub() const {
+    return m_pubkey.isEmpty() ? QString() : nostr::encodeNpub(nostr::hexToBytes(m_pubkey));
+}
+QString Backend::nsec() const {
+    return m_secret.isEmpty() ? QString() : nostr::encodeNsec(m_secret);
+}
+
+QString Backend::displayName() const {
+    if (m_pubkey.isEmpty())
+        return QString();
+    const QString name = profileName(m_pubkey);
+    return name.isEmpty() ? shortNpubFor(m_pubkey) : name;
+}
+
+bool Backend::generateIdentity() {
+    cancelPendingOperations();
+    QByteArray secret;
+    if (!nostr::createSeckey(&secret))
+        return false;
+    QByteArray pubkey;
+    if (!nostr::derivePubkey(secret, &pubkey))
+        return false;
+    m_secret = secret;
+    m_pubkey = nostr::bytesToHex(pubkey);
+    m_publicMode = false;
+    m_error.clear();
+    loadContactsFor(m_pubkey);
+    rebuildFeed();
+    scheduleStateSave();
+    setFlash(Flash::IdentityCreated);
+    emit identityChanged();
+    emit modeChanged();
+    if (m_started)
+        subscribeIdentity();
+    return true;
+}
+
+bool Backend::importIdentity(const QString &text) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        setError(tr("Paste an nsec key or a public key."));
+        return false;
+    }
+    const nostr::Entity entity = nostr::parseInput(trimmed);
+    if (!entity.valid) {
+        setError(tr("That isn't a valid Nostr key."));
+        return false;
+    }
+    QByteArray secret;
+    QString pubkey;
+    if (entity.hrp == QLatin1String("nsec")) {
+        secret = entity.data;
+        QByteArray derived;
+        if (!nostr::derivePubkey(secret, &derived)) {
+            setError(tr("That isn't a valid Nostr key."));
+            return false;
+        }
+        pubkey = nostr::bytesToHex(derived);
+    } else if (entity.hrp == QLatin1String("npub")
+               || (entity.hrp == QLatin1String("hex") && entity.data.size() == 32)) {
+        pubkey = nostr::bytesToHex(entity.data);
+    } else if (entity.hrp == QLatin1String("nprofile") && entity.pubkey.size() == 32) {
+        pubkey = nostr::bytesToHex(entity.pubkey);
+    } else {
+        setError(tr("That isn't a valid Nostr key."));
+        return false;
+    }
+    cancelPendingOperations();
+    m_secret = secret;
+    m_pubkey = pubkey;
+    m_publicMode = false;
+    m_error.clear();
+    loadContactsFor(m_pubkey);
+    rebuildFeed();
+    scheduleStateSave();
+    setFlash(secret.isEmpty() ? Flash::ReadOnlyImported : Flash::IdentityImported);
+    emit identityChanged();
+    emit modeChanged();
+    if (m_started)
+        subscribeIdentity();
+    return true;
+}
+
+void Backend::logout() {
+    cancelPendingOperations();
+    m_secret.clear();
+    m_pubkey.clear();
+    m_publicMode = false;
+    m_follows.clear();
+    m_contactTags.clear();
+    m_contactContent.clear();
+    m_contactCreatedAt = 0;
+    m_events.clear();
+    m_profiles.clear();
+    m_contacts.clear();
+    m_shortNpubCache.clear();
+    m_selected = -1;
+    m_notes.clear();
+    m_lastMetaSignature.clear();
+    m_pool.unsubscribeAll();
+    m_feedSubId.clear();
+    m_identitySubId.clear();
+    m_metaSubId.clear();
+    scheduleStateSave();
+    setFlash(Flash::LoggedOut);
+    setLoading(false);
+    emit notesChanged();
+    emit selectionChanged();
+    emit identityChanged();
+    emit modeChanged();
+    emit relaysChanged();
+    if (m_started)
+        subscribePublic();
+}
+
+void Backend::browsePublic() {
+    cancelPendingOperations();
+    m_publicMode = true;
+    emit modeChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribePublic();
+}
+
+void Backend::leavePublic() {
+    if (!m_publicMode)
+        return;
+    cancelPendingOperations();
+    m_publicMode = false;
+    emit modeChanged();
+    rebuildFeed();
+    if (m_started) {
+        if (hasIdentity())
+            subscribeIdentity();
+        else
+            subscribePublic();
+    }
+}
+
+// --- Subscriptions ----------------------------------------------------------
+
+void Backend::replaceSubscription(QString &slot, const QString &id, const QJsonObject &filter) {
+    if (!slot.isEmpty() && slot != id)
+        m_pool.unsubscribe(slot);
+    slot = id;
+    m_pool.subscribe(id, filter);
+}
+
+void Backend::subscribeIdentity() {
+    if (m_pubkey.isEmpty())
+        return;
+    ++m_subSerial;
+    QJsonObject filter;
+    filter.insert(QStringLiteral("authors"), QJsonArray{m_pubkey});
+    filter.insert(QStringLiteral("kinds"), QJsonArray{kContactsKind, kProfileKind});
+    filter.insert(QStringLiteral("limit"), kContactFetchLimit);
+    replaceSubscription(m_identitySubId, QStringLiteral("identity-%1").arg(m_subSerial), filter);
+    if (!readOnly())
+        subscribePublic();
+    else
+        setLoading(false);
+}
+
+void Backend::subscribePublic() {
+    ++m_subSerial;
+    QJsonObject filter;
+    QJsonArray authors;
+    if (!m_publicMode && !m_follows.isEmpty()) {
+        for (const QString &pubkey : m_follows)
+            authors.append(pubkey);
+        if (!authors.contains(QJsonValue(m_pubkey)))
+            authors.append(m_pubkey);
+    }
+    if (!authors.isEmpty())
+        filter.insert(QStringLiteral("authors"), authors);
+    filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind});
+    filter.insert(QStringLiteral("limit"), kPublicFeedLimit);
+    replaceSubscription(m_feedSubId, QStringLiteral("feed-%1").arg(m_subSerial), filter);
+    setLoading(true);
+    m_loadingTimer.start();
+}
+
+void Backend::scheduleMetadataRequest() {
+    m_metaTimer.start();
+}
+
+void Backend::requestUnknownProfiles() {
+    QJsonArray authors;
+    for (const QVariant &value : m_notes) {
+        const QString pubkey = value.toMap().value(QStringLiteral("pubkey")).toString();
+        if (pubkey.isEmpty() || m_profiles.contains(pubkey) || authors.contains(QJsonValue(pubkey)))
+            continue;
+        authors.append(pubkey);
+    }
+    if (authors.isEmpty())
+        return;
+    const QString signature = QString::fromUtf8(QJsonDocument(authors).toJson(QJsonDocument::Compact));
+    if (signature == m_lastMetaSignature)
+        return;
+    m_lastMetaSignature = signature;
+    replaceSubscription(m_metaSubId, QStringLiteral("meta-%1").arg(++m_subSerial),
+                        QJsonObject{{QStringLiteral("authors"), authors},
+                                    {QStringLiteral("kinds"), QJsonArray{kProfileKind}},
+                                    {QStringLiteral("limit"), static_cast<int>(authors.size())}});
+}
+
+void Backend::refresh() {
+    cancelPendingOperations();
+    m_error.clear();
+    emit errorChanged();
+    if (m_publicMode)
+        subscribePublic();
+    else if (hasIdentity())
+        subscribeIdentity();
+    else
+        subscribePublic();
+    if (connectedRelays() == 0)
+        setLoading(false);
+}
+
+// --- Feed -------------------------------------------------------------------
+
+void Backend::ingestEvent(const QJsonObject &object) {
+    handleEventObject(object);
+}
+
+void Backend::handleEventObject(const QJsonObject &object) {
+    bool ok = false;
+    const nostr::Event event = nostr::Event::fromJson(object, &ok);
+    if (!ok || !event.verifyId() || !event.verifySignature())
+        return;
+    if (event.kind == kProfileKind)
+        ingestProfile(event);
+    else if (event.kind == kContactsKind)
+        ingestContactList(event);
+    else if (event.kind == kNoteKind)
+        ingestNote(event);
+}
+
+void Backend::ingestProfile(const nostr::Event &event) {
+    const auto existing = m_profiles.constFind(event.pubkey);
+    if (existing != m_profiles.constEnd() && existing->updatedAt >= event.createdAt)
+        return;
+    const QJsonObject meta = QJsonDocument::fromJson(event.content.toUtf8()).object();
+    Profile profile;
+    profile.updatedAt = event.createdAt;
+    profile.name = meta.value(QStringLiteral("name")).toString();
+    profile.displayName = meta.value(QStringLiteral("display_name")).toString();
+    profile.about = meta.value(QStringLiteral("about")).toString();
+    profile.picture = meta.value(QStringLiteral("picture")).toString();
+    profile.nip05 = meta.value(QStringLiteral("nip05")).toString();
+    profile.website = meta.value(QStringLiteral("website")).toString();
+    m_profiles.insert(event.pubkey, profile);
+    m_events.insert(event.id, event);
+    scheduleStateSave();
+    if (event.pubkey == m_pubkey)
+        emit identityChanged();
+    rebuildFeed();
+}
+
+void Backend::ingestContactList(const nostr::Event &event) {
+    const auto existing = m_contacts.constFind(event.pubkey);
+    if (existing != m_contacts.constEnd() && existing->createdAt > event.createdAt)
+        return;
+    if (event.pubkey == m_pubkey) {
+        if (m_pendingContact)
+            return;
+        if (existing != m_contacts.constEnd() && existing->createdAt >= event.createdAt)
+            return;
+        applyContactState(event.tags, event.content, event.createdAt);
+        m_events.insert(event.id, event);
+        rebuildFeed();
+        emit identityChanged();
+        emit selectionChanged();
+        if (m_started && !readOnly() && !m_publicMode)
+            subscribePublic();
+    } else {
+        m_contacts.insert(event.pubkey, ContactState{event.createdAt, event.content, event.tags});
+        scheduleStateSave();
+    }
+}
+
+void Backend::ingestNote(const nostr::Event &event) {
+    if (m_events.contains(event.id))
+        return;
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    if (includeInFeed(event)) {
+        rebuildFeed();
+        scheduleMetadataRequest();
+        scheduleStateSave();
+    }
+}
+
+bool Backend::includeInFeed(const nostr::Event &event) const {
+    if (event.kind != kNoteKind)
+        return false;
+    if (m_publicMode || m_follows.isEmpty())
+        return true;
+    return m_follows.contains(event.pubkey) || event.pubkey == m_pubkey;
+}
+
+void Backend::pruneEvents() {
+    QList<QPair<qint64, QString>> ordered;
+    ordered.reserve(m_events.size());
+    for (auto it = m_events.constBegin(); it != m_events.constEnd(); ++it)
+        ordered.append({it->createdAt, it.key()});
+    std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    while (ordered.size() > kMaxEvents)
+        m_events.remove(ordered.takeLast().second);
+}
+
+QString Backend::profileName(const QString &pubkey) const {
+    const auto it = m_profiles.constFind(pubkey);
+    if (it != m_profiles.constEnd()) {
+        if (!it->displayName.isEmpty())
+            return it->displayName;
+        if (!it->name.isEmpty())
+            return it->name;
+    }
+    return QString();
+}
+
+QString Backend::initialFor(const QString &name) {
+    const QString trimmed = name.trimmed();
+    return trimmed.isEmpty() ? QStringLiteral("?") : trimmed.left(1).toUpper();
+}
+
+QString Backend::shortNpubFor(const QString &pubkey) const {
+    const auto cached = m_shortNpubCache.constFind(pubkey);
+    if (cached != m_shortNpubCache.constEnd())
+        return *cached;
+    const QString encoded = nostr::encodeNpub(nostr::hexToBytes(pubkey));
+    const QString shortForm = encoded.size() > 18
+                                  ? encoded.left(10) + QChar(0x2026) + encoded.right(6)
+                                  : encoded;
+    m_shortNpubCache.insert(pubkey, shortForm);
+    return shortForm;
+}
+
+QVariantMap Backend::noteToMap(const nostr::Event &event) const {
+    QVariantMap map;
+    const QString name = profileName(event.pubkey);
+    const QString display = name.isEmpty() ? shortNpubFor(event.pubkey) : name;
+    map.insert(QStringLiteral("id"), event.id);
+    map.insert(QStringLiteral("pubkey"), event.pubkey);
+    map.insert(QStringLiteral("createdAt"), static_cast<double>(event.createdAt));
+    map.insert(QStringLiteral("content"), event.content);
+    map.insert(QStringLiteral("author"), display);
+    map.insert(QStringLiteral("initial"), initialFor(display));
+    map.insert(QStringLiteral("avatar"), m_profiles.value(event.pubkey).picture);
+    map.insert(QStringLiteral("followed"), m_follows.contains(event.pubkey));
+    map.insert(QStringLiteral("own"), event.pubkey == m_pubkey);
+    QStringList replyTo;
+    for (const QStringList &tag : event.tags) {
+        if (tag.size() >= 2 && tag.first() == QLatin1String("e"))
+            replyTo << tag.at(1);
+    }
+    map.insert(QStringLiteral("replyTo"), replyTo);
+    return map;
+}
+
+void Backend::rebuildFeed() {
+    const QString previousId = selectedNote().value(QStringLiteral("id")).toString();
+    QList<nostr::Event> visible;
+    for (const nostr::Event &event : std::as_const(m_events)) {
+        if (includeInFeed(event))
+            visible.append(event);
+    }
+    std::sort(visible.begin(), visible.end(), [](const nostr::Event &a, const nostr::Event &b) {
+        if (a.createdAt != b.createdAt)
+            return a.createdAt > b.createdAt;
+        return a.id < b.id;
+    });
+    if (visible.size() > 300)
+        visible.resize(300);
+    QVariantList notes;
+    notes.reserve(visible.size());
+    for (const nostr::Event &event : visible)
+        notes.append(noteToMap(event));
+    const int oldSelected = m_selected;
+    m_notes = notes;
+    int nextSelected = -1;
+    if (!previousId.isEmpty()) {
+        for (int i = 0; i < m_notes.size(); ++i) {
+            if (m_notes.at(i).toMap().value(QStringLiteral("id")).toString() == previousId) {
+                nextSelected = i;
+                break;
+            }
+        }
+    }
+    if (nextSelected < 0 && !m_notes.isEmpty())
+        nextSelected = qBound(0, oldSelected, m_notes.size() - 1);
+    m_selected = nextSelected;
+    emit notesChanged();
+    emit selectionChanged();
+}
+
+QVariantMap Backend::selectedNote() const {
+    if (m_selected < 0 || m_selected >= m_notes.size())
+        return {};
+    return m_notes.at(m_selected).toMap();
+}
+
+bool Backend::selectedFollowing() const {
+    const QString pubkey = selectedNote().value(QStringLiteral("pubkey")).toString();
+    return !pubkey.isEmpty() && m_follows.contains(pubkey);
+}
+
+void Backend::selectNoteId(const QString &id) {
+    for (int i = 0; i < m_notes.size(); ++i) {
+        if (m_notes.at(i).toMap().value(QStringLiteral("id")).toString() == id) {
+            selectIndex(i);
+            return;
+        }
+    }
+}
+
+void Backend::selectIndex(int index) {
+    if (m_notes.isEmpty()) {
+        if (m_selected != -1) {
+            m_selected = -1;
+            emit selectionChanged();
+        }
+        return;
+    }
+    const int bounded = qBound(0, index, m_notes.size() - 1);
+    if (bounded == m_selected)
+        return;
+    m_selected = bounded;
+    emit selectionChanged();
+}
+
+void Backend::selectRelative(int delta) {
+    if (m_notes.isEmpty())
+        return;
+    if (m_selected < 0) {
+        selectIndex(delta > 0 ? 0 : m_notes.size() - 1);
+        return;
+    }
+    selectIndex(m_selected + delta);
+}
+
+void Backend::setLoading(bool loading) {
+    if (m_loading == loading)
+        return;
+    m_loading = loading;
+    if (!loading)
+        m_loadingTimer.stop();
+    emit loadingChanged();
+}
+
+void Backend::setError(const QString &message) {
+    if (m_error == message)
+        return;
+    m_error = message;
+    emit errorChanged();
+}
+
+void Backend::clearErrorInternal() {
+    if (m_error.isEmpty())
+        return;
+    m_error.clear();
+    emit errorChanged();
+}
+
+void Backend::clearError() { clearErrorInternal(); }
+
+void Backend::clearStatus() {
+    m_flashTimer.stop();
+    m_flash = Flash::None;
+    m_flashArgument.clear();
+    emit statusChanged();
+}
+
+void Backend::setFlash(Flash flash, const QString &argument) {
+    m_flash = flash;
+    m_flashArgument = argument;
+    emit statusChanged();
+    if (flash != Flash::None)
+        m_flashTimer.start();
+}
+
+QString Backend::statusText() const {
+    switch (m_flash) {
+    case Flash::Published: return tr("Published");
+    case Flash::Following: return tr("Following");
+    case Flash::Unfollowed: return tr("Unfollowed");
+    case Flash::IdentityCreated: return tr("New identity created");
+    case Flash::IdentityImported: return tr("Key imported");
+    case Flash::ReadOnlyImported: return tr("Public key added (read-only)");
+    case Flash::LoggedOut: return tr("Logged out");
+    case Flash::Copied: return tr("Copied");
+    case Flash::None: return {};
+    }
+    return {};
+}
+
+// --- Publishing -------------------------------------------------------------
+
+bool Backend::publishNote(const QString &content) {
+    const QString body = content.trimmed();
+    if (body.isEmpty()) {
+        setError(tr("Nothing to publish yet."));
+        return false;
+    }
+    if (!canPublish()) {
+        setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
+                            : tr("Create or import an identity first."));
+        return false;
+    }
+    if (connectedRelays() == 0) {
+        setError(tr("No relays are connected. Check your connection and try again."));
+        return false;
+    }
+    const nostr::Event event = nostr::Event::createSigned(kNoteKind, body, {}, m_secret);
+    if (event.id.isEmpty()) {
+        setError(tr("Could not sign the note."));
+        return false;
+    }
+    m_error.clear();
+    emit errorChanged();
+    m_pool.publish(event.toJson());
+    m_publishing = true;
+    emit publishingChanged();
+    m_pendingNoteId = event.id;
+    m_pendingNote = event;
+    m_pendingNoteRejects = 0;
+    m_pendingNoteRejectError.clear();
+    m_publishTimer.start();
+    return true;
+}
+
+void Backend::handleOk(const QString &eventId, bool accepted, const QString &message) {
+    if (!m_pendingNoteId.isEmpty() && eventId == m_pendingNoteId) {
+        if (!accepted) {
+            ++m_pendingNoteRejects;
+            if (m_pendingNoteRejectError.isEmpty())
+                m_pendingNoteRejectError = message;
+            if (m_pendingNoteRejects >= qMax(1, connectedRelays()))
+                finishPublish(false, m_pendingNoteRejectError);
+            return;
+        }
+        finishPublish(true, {});
+        return;
+    }
+    if (m_pendingContact && eventId == m_pendingContactId) {
+        if (!accepted) {
+            ++m_pendingContactRejects;
+            if (m_pendingContactRejectError.isEmpty())
+                m_pendingContactRejectError = message;
+            if (m_pendingContactRejects >= qMax(1, connectedRelays()))
+                finishContactPublish(false, m_pendingContactRejectError);
+            return;
+        }
+        finishContactPublish(true, {});
+    }
+}
+
+void Backend::inflatePublishedNote() {
+    if (m_pendingNote.id.isEmpty())
+        return;
+    ingestNote(m_pendingNote);
+    selectNoteId(m_pendingNote.id);
+}
+
+void Backend::finishPublish(bool ok, const QString &message) {
+    m_publishTimer.stop();
+    m_publishing = false;
+    m_lastPublishOk = ok;
+    QString error;
+    if (ok) {
+        inflatePublishedNote();
+        setFlash(Flash::Published);
+    } else {
+        error = message.isEmpty() ? tr("The relays did not accept the note.") : message;
+        setError(tr("Publishing failed: %1").arg(error));
+    }
+    m_pendingNoteId.clear();
+    m_pendingNote = nostr::Event{};
+    emit publishingChanged();
+    emit publishFinished(ok, error);
+}
+
+void Backend::handlePublishTimeout() {
+    if (m_pendingNoteId.isEmpty() || !m_publishing)
+        return;
+    finishPublish(false, m_pendingNoteRejectError.isEmpty() ? tr("No relay answered in time.")
+                                                            : m_pendingNoteRejectError);
+}
+
+bool Backend::waitForPublish(int timeoutMs) {
+    m_lastPublishOk = false;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    connect(this, &Backend::publishFinished, &loop, &QEventLoop::quit);
+    timer.start(timeoutMs);
+    loop.exec();
+    return m_lastPublishOk;
+}
+
+// --- Follows ----------------------------------------------------------------
+
+bool Backend::isFollowing(const QString &pubkey) const {
+    return !pubkey.isEmpty() && m_follows.contains(pubkey.toLower());
+}
+
+void Backend::toggleFollow() {
+    if (!canPublish()) {
+        if (readOnly())
+            setError(tr("This is a read-only identity. Import an nsec key to follow people."));
+        else
+            setError(tr("Create or import an identity first."));
+        return;
+    }
+    if (m_pendingContact)
+        return;
+    const QVariantMap note = selectedNote();
+    const QString target = note.value(QStringLiteral("pubkey")).toString();
+    if (target.isEmpty())
+        return;
+    if (target == m_pubkey) {
+        setError(tr("You can't follow yourself."));
+        emit followFinished(false, m_error);
+        return;
+    }
+    const bool adding = !m_follows.contains(target);
+    QList<QStringList> tags = m_contactTags;
+    if (adding) {
+        bool present = false;
+        for (const QStringList &tag : tags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p") && tag.at(1).toLower() == target) {
+                present = true;
+                break;
+            }
+        }
+        if (!present)
+            tags.append(QStringList{QStringLiteral("p"), target});
+    } else {
+        for (int i = tags.size() - 1; i >= 0; --i) {
+            const QStringList &tag = tags.at(i);
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p") && tag.at(1).toLower() == target)
+                tags.removeAt(i);
+        }
+    }
+    if (connectedRelays() == 0) {
+        setError(tr("No relays are connected. Check your connection and try again."));
+        emit followFinished(false, m_error);
+        return;
+    }
+    const nostr::Event event = nostr::Event::createSigned(kContactsKind, m_contactContent, tags, m_secret);
+    if (event.id.isEmpty()) {
+        setError(tr("Could not sign the follow list."));
+        emit followFinished(false, m_error);
+        return;
+    }
+    m_pendingFollowTarget = target;
+    m_pendingFollowAdding = adding;
+    m_pendingContact = true;
+    m_pendingContactId = event.id;
+    m_pendingContactEvent = event;
+    m_pendingContactTags = tags;
+    m_pendingContactContent = m_contactContent;
+    m_pendingContactRejects = 0;
+    m_pendingContactRejectError.clear();
+    m_contactTimer.start();
+    m_pool.publish(event.toJson());
+}
+
+void Backend::finishContactPublish(bool ok, const QString &message) {
+    m_contactTimer.stop();
+    m_pendingContact = false;
+    m_pendingContactId.clear();
+    QString error;
+    if (ok) {
+        const qint64 createdAt = m_pendingContactEvent.createdAt;
+        m_contactTags = m_pendingContactTags;
+        m_contactContent = m_pendingContactContent;
+        m_contactCreatedAt = createdAt;
+        m_follows.clear();
+        for (const QStringList &tag : m_contactTags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+                m_follows.insert(tag.at(1).toLower());
+        }
+        if (!m_pubkey.isEmpty())
+            storeContactsFor(m_pubkey, ContactState{createdAt, m_contactContent, m_contactTags});
+        setFlash(m_pendingFollowAdding ? Flash::Following : Flash::Unfollowed);
+        emit followFinished(true, {});
+        if (m_started && !m_publicMode && !readOnly())
+            subscribePublic();
+    } else {
+        error = message.isEmpty() ? tr("The relays did not accept the follow list.") : message;
+        setError(tr("Following failed: %1").arg(error));
+        emit followFinished(false, error);
+    }
+    m_pendingContactTags.clear();
+    m_pendingContactContent.clear();
+    m_pendingFollowTarget.clear();
+    m_pendingFollowAdding = false;
+    m_pendingContactEvent = nostr::Event{};
+    rebuildFeed();
+}
+
+void Backend::handleContactTimeout() {
+    if (!m_pendingContact)
+        return;
+    finishContactPublish(false, m_pendingContactRejectError.isEmpty() ? tr("No relay answered in time.")
+                                                                      : m_pendingContactRejectError);
+}
+
+// --- Relays -----------------------------------------------------------------
+
+QString Backend::relayErrorText(const QString &input, QUrl *normalized) const {
+    const QString error = RelayPool::normalizeRelayUrl(input, normalized);
+    if (error.isEmpty())
+        return {};
+    if (error == QLatin1String("Enter a relay address"))
+        return tr("Enter a relay address.");
+    if (error == QLatin1String("Not a valid relay address"))
+        return tr("That isn't a valid relay address.");
+    if (error == QLatin1String("A relay address must start with ws:// or wss://"))
+        return tr("A relay address must start with ws:// or wss://.");
+    if (error == QLatin1String("The relay address needs a host name"))
+        return tr("The relay address needs a host name.");
+    if (error == QLatin1String("A relay address can't have a query or fragment"))
+        return tr("A relay address can't have a query or fragment.");
+    if (error == QLatin1String("A relay address can't have a path"))
+        return tr("A relay address can't have a path.");
+    return tr("That isn't a valid relay address.");
+}
+
+bool Backend::addRelay(const QString &url) {
+    QUrl normalized;
+    const QString error = relayErrorText(url, &normalized);
+    if (!error.isEmpty()) {
+        setError(error);
+        return false;
+    }
+    const QString text = normalized.toString();
+    if (m_pool.hasRelay(text)) {
+        setError(tr("That relay is already in the list."));
+        return false;
+    }
+    m_pool.addRelay(text);
+    if (!saveConfig()) {
+        m_pool.removeRelay(text);
+        return false;
+    }
+    emit relaysChanged();
+    return true;
+}
+
+void Backend::removeRelay(const QString &url) {
+    if (!m_pool.hasRelay(url))
+        return;
+    m_pool.removeRelay(url);
+    if (!saveConfig())
+        m_pool.addRelay(url);
+    emit relaysChanged();
+}
+
+QVariantList Backend::relays() const { return m_pool.relayStates(); }
+int Backend::relayCount() const { return m_pool.relayCount(); }
+int Backend::connectedRelays() const { return m_pool.connectedCount(); }
+
+bool Backend::waitForConnected(int timeoutMs) {
+    if (connectedRelays() > 0)
+        return true;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    const QMetaObject::Connection connection = connect(this, &Backend::relaysChanged, &loop, [this, &loop] {
+        if (connectedRelays() > 0)
+            loop.quit();
+    });
+    timer.start(timeoutMs);
+    loop.exec();
+    disconnect(connection);
+    return connectedRelays() > 0;
+}
+
+// --- Clipboard and presentation ---------------------------------------------
+
+void Backend::copyText(const QString &text) {
+    if (text.isEmpty() || !QGuiApplication::clipboard())
+        return;
+    QGuiApplication::clipboard()->setText(text);
+    setFlash(Flash::Copied);
+}
+
+QString Backend::npubFor(const QString &pubkey) const {
+    if (!nostr::isValidHex(pubkey, 32))
+        return {};
+    return nostr::encodeNpub(nostr::hexToBytes(pubkey.toLower()));
+}
+
+QString Backend::noteFor(const QString &id) const {
+    if (!nostr::isValidEventId(id))
+        return {};
+    return nostr::encodeNote(nostr::hexToBytes(id.toLower()));
+}
+
+QString Backend::shortKey(const QString &text) const {
+    const QString trimmed = text.trimmed();
+    return trimmed.size() > 18 ? trimmed.left(10) + QChar(0x2026) + trimmed.right(6) : trimmed;
+}
+
+// --- Pending operations -----------------------------------------------------
+
+void Backend::cancelPendingOperations() {
+    m_publishTimer.stop();
+    if (m_publishing) {
+        m_publishing = false;
+        emit publishingChanged();
+    }
+    m_pendingNoteId.clear();
+    m_pendingNote = nostr::Event{};
+    m_pendingNoteRejects = 0;
+    m_pendingNoteRejectError.clear();
+
+    m_contactTimer.stop();
+    m_pendingContact = false;
+    m_pendingContactId.clear();
+    m_pendingContactEvent = nostr::Event{};
+    m_pendingContactTags.clear();
+    m_pendingContactContent.clear();
+    m_pendingFollowTarget.clear();
+    m_pendingFollowAdding = false;
+    m_pendingContactRejects = 0;
+    m_pendingContactRejectError.clear();
+}

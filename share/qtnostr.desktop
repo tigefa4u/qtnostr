@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Qtnostr
+Name[da]=Qtnostr
+Comment=Read and write Nostr notes from the keyboard
+Comment[da]=Læs og skriv Nostr-noter fra tastaturet
+Exec=qtnostr
+Icon=qtnostr
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=qtnostr
