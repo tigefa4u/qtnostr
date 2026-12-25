@@ -121,6 +121,7 @@ ApplicationWindow {
                                       || relaysDialog.opened || discardDialog.opened
                                       || identityConfirmDialog.opened || quitDialog.opened
                                       || profileDialog.opened || searchDialog.opened
+                                      || reportDialog.opened
     readonly property bool singleKeys: !anyDialog && !help.opened
     readonly property var selected: backend.selectedNote
     readonly property bool composeDirty: composeField.text.trim().length > 0
@@ -216,8 +217,30 @@ ApplicationWindow {
     function openProfile(pubkey) {
         if (!pubkey)
             return
+        profileDialog.pubkey = pubkey
         win.profileData = backend.profileFor(pubkey)
+        backend.requestProfileDetails(pubkey)
         profileDialog.open()
+    }
+
+    function openComment() {
+        if (!backend.canPublish) {
+            openIdentity()
+            return
+        }
+        if (backend.startComment())
+            composeDialog.open()
+    }
+
+    function openReport() {
+        if (!backend.noteCount || !win.selected.id)
+            return
+        if (!backend.canPublish) {
+            openIdentity()
+            return
+        }
+        reportDialog.reason = "other"
+        reportDialog.open()
     }
 
     function openIdentity() {
@@ -249,7 +272,7 @@ ApplicationWindow {
     Shortcut { sequence: "End"; enabled: win.singleKeys; onActivated: backend.selectIndex(backend.noteCount - 1) }
     Shortcut { sequence: "Return"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: win.mode = win.mode === 0 ? 1 : 0 }
     Shortcut { sequence: "Escape"; enabled: !win.anyDialog && !help.opened && win.mode === 1; onActivated: win.mode = 0 }
-    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.timelinePubkey !== "" || backend.searchQuery !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else if (backend.timelinePubkey !== "") backend.clearUserTimeline(); else if (backend.searchQuery !== "") backend.clearSearch(); else backend.clearError() } }
+    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.timelinePubkey !== "" || backend.searchQuery !== "" || backend.bookmarkMode || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else if (backend.timelinePubkey !== "") backend.clearUserTimeline(); else if (backend.searchQuery !== "") backend.clearSearch(); else if (backend.bookmarkMode) backend.clearBookmarks(); else backend.clearError() } }
     Shortcut { sequence: "F"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.toggleFollow() }
     Shortcut { sequence: "T"; enabled: win.singleKeys && (backend.hasIdentity || backend.timelinePubkey !== ""); onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
     Shortcut { sequence: "U"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: backend.viewUserTimeline(win.selected.pubkey || "") }
@@ -260,6 +283,12 @@ ApplicationWindow {
     Shortcut { sequence: "/"; enabled: win.singleKeys; onActivated: searchDialog.open() }
     Shortcut { sequence: "M"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: win.openDirectMessage(win.selected.pubkey || "") }
     Shortcut { sequence: "C"; enabled: win.singleKeys && backend.noteCount > 0 && !win.selected.locked; onActivated: backend.copyText(win.selected.content || "") }
+    Shortcut { sequence: "B"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: backend.toggleBookmark() }
+    Shortcut { sequence: "Shift+B"; enabled: win.singleKeys && backend.hasIdentity; onActivated: backend.bookmarkMode ? backend.clearBookmarks() : backend.showBookmarks() }
+    Shortcut { sequence: "X"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.pubkey !== backend.pubkey && win.selected.encrypted !== true; onActivated: backend.toggleMute() }
+    Shortcut { sequence: "H"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: { if (backend.canPublish) backend.highlightNote(); else win.openIdentity() } }
+    Shortcut { sequence: "E"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: win.openReport() }
+    Shortcut { sequence: "Shift+C"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: win.openComment() }
     Shortcut { sequence: "Ctrl+Return"; enabled: composeDialog.opened; onActivated: composeDialog.tryPublish() }
 
     Connections {
@@ -279,9 +308,19 @@ ApplicationWindow {
                 composeField.text = ""
                 composeSubject.text = ""
                 composeDialog.sensitive = false
+                composeDialog.protectedEvent = false
                 win.composeTarget = ""
                 composeDialog.close()
             }
+        }
+        function onProfileUpdated(pubkey) {
+            if (profileDialog.opened && profileDialog.pubkey !== ""
+                && (pubkey === "" || pubkey === profileDialog.pubkey))
+                win.profileData = backend.profileFor(profileDialog.pubkey)
+        }
+        function onBookmarkModeChanged() {
+            if (backend.bookmarkMode)
+                win.mode = 0
         }
         function onErrorChanged() {
             if (backend.error !== "")
@@ -347,6 +386,7 @@ ApplicationWindow {
                             font.bold: true
                             text: backend.hashtagFilter !== "" ? "#" + backend.hashtagFilter
                                   : backend.timelinePubkey !== "" ? "@" + backend.timelineAuthor
+                                  : backend.bookmarkMode ? qsTr("Bookmarks")
                                   : backend.publicMode || !backend.hasIdentity ? qsTr("Public timeline") : qsTr("Following")
                             color: win.fg
                         }
@@ -895,6 +935,58 @@ ApplicationWindow {
                                         }
                                     }
 
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        PanelButton {
+                                            id: bookmarkButton
+                                            objectName: "bookmarkButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: win.selected.bookmarked === true ? qsTr("Bookmarked") : qsTr("Bookmark")
+                                            highlighted: win.selected.bookmarked === true
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.toggleBookmark()
+                                        }
+                                        PanelButton {
+                                            id: commentButton
+                                            objectName: "commentButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: qsTr("Comment")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: win.openComment()
+                                        }
+                                        PanelButton {
+                                            id: highlightButton
+                                            objectName: "highlightButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: qsTr("Highlight")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: {
+                                                if (backend.canPublish)
+                                                    backend.highlightNote()
+                                                else
+                                                    win.openIdentity()
+                                            }
+                                        }
+                                        PanelButton {
+                                            id: muteButton
+                                            objectName: "muteButton"
+                                            visible: (win.selected.pubkey || "") !== "" && win.selected.pubkey !== backend.pubkey && win.selected.encrypted !== true
+                                            text: win.selected.muted === true ? qsTr("Unmute") : qsTr("Mute")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.toggleMute()
+                                        }
+                                        PanelButton {
+                                            id: reportButton
+                                            objectName: "reportButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: qsTr("Report")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: win.openReport()
+                                        }
+                                    }
+
                                     PlainLabel {
                                         objectName: "reactionSummary"
                                         Layout.fillWidth: true
@@ -1270,6 +1362,139 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: reportDialog
+        objectName: "reportDialog"
+        property string reason: "other"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: win.dialogPadding
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle {
+            color: win.bg
+            border.color: win.line
+            border.width: 1
+        }
+        onOpened: {
+            backend.clearError()
+            reportCommentField.text = ""
+            reportCommentField.forceActiveFocus()
+        }
+
+        Flickable {
+            id: reportFlick
+            implicitWidth: reportBody.implicitWidth
+            implicitHeight: Math.min(reportBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: reportBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(reportFlick, event, false) }
+            onContentHeightChanged: Qt.callLater(win.ensureDialogVisible)
+            onHeightChanged: Qt.callLater(win.ensureDialogVisible)
+
+            ScrollBar.vertical: ScrollBar {
+                policy: reportFlick.contentHeight > reportFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+            }
+
+            ColumnLayout {
+                id: reportBody
+                width: reportFlick.width - reportFlick.gutter
+                implicitWidth: Math.min(Math.round(460 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 12
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Report note")
+                    font.pixelSize: win.fontSize("heading", 18)
+                    font.bold: true
+                }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Reports are signed with your key and sent to relays (NIP-56).")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Repeater {
+                        model: [
+                            { value: "nsfw", label: qsTr("NSFW") },
+                            { value: "nudity", label: qsTr("Nudity") },
+                            { value: "profanity", label: qsTr("Profanity") },
+                            { value: "illegal", label: qsTr("Illegal") },
+                            { value: "spam", label: qsTr("Spam") },
+                            { value: "impersonation", label: qsTr("Impersonation") },
+                            { value: "malware", label: qsTr("Malware") },
+                            { value: "other", label: qsTr("Other") }
+                        ]
+                        delegate: PanelButton {
+                            required property var modelData
+                            objectName: "reportReason_" + modelData.value
+                            text: modelData.label
+                            highlighted: reportDialog.reason === modelData.value
+                            focusPolicy: Qt.NoFocus
+                            onClicked: reportDialog.reason = modelData.value
+                        }
+                    }
+                }
+
+                TextField {
+                    id: reportCommentField
+                    objectName: "reportCommentField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Details (optional)")
+                    placeholderTextColor: win.muted
+                    color: win.fg
+                    font.pixelSize: win.fontSize("body", 13)
+                    selectByMouse: true
+                }
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: backend.error !== ""
+                    text: backend.error
+                    color: win.accentColor
+                    wrapMode: Text.Wrap
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Item { Layout.fillWidth: true }
+                    PanelButton {
+                        id: cancelReportButton
+                        objectName: "cancelReportButton"
+                        text: qsTr("Cancel")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: reportDialog.close()
+                    }
+                    PanelButton {
+                        id: sendReportButton
+                        objectName: "sendReportButton"
+                        text: qsTr("Send report")
+                        highlighted: true
+                        focusPolicy: Qt.NoFocus
+                        onClicked: {
+                            if (backend.reportSelected(reportDialog.reason, reportCommentField.text))
+                                reportDialog.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
         id: composeDialog
         objectName: "composeDialog"
         anchors.centerIn: Overlay.overlay
@@ -1280,6 +1505,8 @@ ApplicationWindow {
         property real customEditorWidth: -1
         property real customEditorHeight: -1
         property bool sensitive: false
+        property bool protectedEvent: false
+        readonly property bool isComment: backend.commentTarget.id !== undefined && backend.commentTarget.id !== ""
         readonly property real minimumEditorWidth: Math.min(Math.round(320 * win.layoutScale), win.dialogMaxWidth)
         readonly property real minimumEditorHeight: Math.round(110 * win.layoutScale)
         readonly property real editorWidth: customEditorWidth > 0
@@ -1296,14 +1523,17 @@ ApplicationWindow {
         onOpened: {
             backend.clearError()
             sensitive = false
+            protectedEvent = false
             composeField.forceActiveFocus()
             Qt.callLater(win.ensureFocusVisible)
         }
         onRejected: {
             if (win.composeDirty)
                 discardDialog.open()
-            else
+            else {
                 backend.cancelReply()
+                backend.cancelComment()
+            }
         }
 
         function tryPublish() {
@@ -1315,7 +1545,7 @@ ApplicationWindow {
                 composeDialog.close()
                 return
             }
-            backend.publishNote(composeField.text, composeSubject.text, sensitive)
+            backend.publishNote(composeField.text, composeSubject.text, sensitive, protectedEvent)
         }
 
         Flickable {
@@ -1349,10 +1579,29 @@ ApplicationWindow {
                 PlainLabel {
                     Layout.fillWidth: true
                     text: win.composeTarget !== "" ? qsTr("Private message")
+                          : composeDialog.isComment ? qsTr("Comment")
                           : backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
                           ? qsTr("Reply") : qsTr("New note")
                     font.pixelSize: win.fontSize("heading", 18)
                     font.bold: true
+                }
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: composeDialog.isComment
+                    text: visible ? qsTr("Comment on %1").arg(backend.commentTarget.author || "") : ""
+                    color: win.accentColor
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: composeDialog.isComment
+                    text: backend.commentTarget.preview || ""
+                    color: win.muted
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    font.pixelSize: win.fontSize("body", 12)
                 }
 
                 PlainLabel {
@@ -1491,9 +1740,9 @@ ApplicationWindow {
                     font.pixelSize: win.fontSize("body", 12)
                 }
 
-                RowLayout {
+                Flow {
                     Layout.fillWidth: true
-                    spacing: 10
+                    spacing: 8
 
                     PanelButton {
                         id: sensitiveButton
@@ -1504,6 +1753,20 @@ ApplicationWindow {
                         enabled: !backend.publishing
                         onClicked: composeDialog.sensitive = !composeDialog.sensitive
                     }
+                    PanelButton {
+                        id: protectedButton
+                        objectName: "protectedButton"
+                        text: composeDialog.protectedEvent ? qsTr("Protected") : qsTr("Mark protected")
+                        highlighted: composeDialog.protectedEvent
+                        focusPolicy: Qt.NoFocus
+                        enabled: !backend.publishing
+                        onClicked: composeDialog.protectedEvent = !composeDialog.protectedEvent
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
 
                     Item { Layout.fillWidth: true }
 
@@ -1607,7 +1870,10 @@ ApplicationWindow {
                         focusPolicy: Qt.TabFocus
                         onClicked: {
                             composeField.text = ""
+                            composeSubject.text = ""
+                            composeDialog.protectedEvent = false
                             backend.cancelReply()
+                            backend.cancelComment()
                             discardDialog.accept()
                         }
                     }
@@ -1619,6 +1885,7 @@ ApplicationWindow {
     Dialog {
         id: profileDialog
         objectName: "profileDialog"
+        property string pubkey: ""
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
@@ -1732,6 +1999,17 @@ ApplicationWindow {
                                 onClicked: backend.copyText(win.profileData.npub || "")
                             }
                         }
+                        PlainLabel {
+                            objectName: "profileStatus"
+                            Layout.fillWidth: true
+                            visible: (win.profileData.status || "") !== ""
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            text: visible ? qsTr("Status: %1").arg(win.profileData.status) : ""
+                            color: win.accentColor
+                            font.pixelSize: win.fontSize("body", 12)
+                        }
                     }
                 }
 
@@ -1770,6 +2048,50 @@ ApplicationWindow {
                     font.pixelSize: win.fontSize("body", 12)
                 }
 
+                Flow {
+                    objectName: "profileBadges"
+                    Layout.fillWidth: true
+                    spacing: 8
+                    visible: (((win.profileData.badges || []).length) > 0)
+
+                    Repeater {
+                        model: win.profileData.badges || []
+                        delegate: Rectangle {
+                            id: badgeCard
+                            required property var modelData
+                            height: badgeRow.implicitHeight + 12
+                            width: badgeRow.implicitWidth + 16
+                            color: win.panel
+                            border.color: win.line
+                            border.width: 1
+
+                            RowLayout {
+                                id: badgeRow
+                                anchors.centerIn: parent
+                                spacing: 6
+
+                                Image {
+                                    objectName: "badgeImage"
+                                    visible: (badgeCard.modelData.image || "") !== ""
+                                    Layout.preferredWidth: Math.round(24 * win.layoutScale)
+                                    Layout.preferredHeight: Math.round(24 * win.layoutScale)
+                                    source: visible ? badgeCard.modelData.image : ""
+                                    asynchronous: true
+                                    cache: true
+                                    fillMode: Image.PreserveAspectFit
+                                    sourceSize.width: Math.max(48, Math.round(48 * win.layoutScale))
+                                }
+                                PlainLabel {
+                                    objectName: "badgeName"
+                                    text: badgeCard.modelData.name || ""
+                                    font.bold: true
+                                    font.pixelSize: win.fontSize("body-small", 11)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Rectangle {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 1
@@ -1804,6 +2126,15 @@ ApplicationWindow {
                             win.openDirectMessage(pubkey)
                         }
                     }
+                    PanelButton {
+                        id: profileMuteButton
+                        objectName: "profileMuteButton"
+                        visible: (win.profileData.pubkey || "") !== "" && win.profileData.own !== true
+                                 && backend.canPublish
+                        text: win.profileData.muted === true ? qsTr("Unmute") : qsTr("Mute")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: backend.toggleMutePubkey(win.profileData.pubkey || "")
+                    }
                     Item { Layout.fillWidth: true }
                     PanelButton {
                         id: closeProfileButton
@@ -1834,6 +2165,7 @@ ApplicationWindow {
         onOpened: {
             backend.clearError()
             revealSecret = false
+            statusField.text = backend.identityProfile.status || ""
             importField.forceActiveFocus()
             Qt.callLater(win.ensureFocusVisible)
         }
@@ -1990,12 +2322,76 @@ ApplicationWindow {
                         font.pixelSize: win.fontSize("body", 12)
                     }
 
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        visible: backend.canPublish
+
+                        PlainLabel {
+                            text: qsTr("Status (NIP-38)")
+                            color: win.muted
+                            font.pixelSize: win.fontSize("body", 12)
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            TextField {
+                                id: statusField
+                                objectName: "identityStatusField"
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("What are you up to?")
+                                placeholderTextColor: win.muted
+                                color: win.fg
+                                font.pixelSize: win.fontSize("body", 12)
+                                selectByMouse: true
+                                onAccepted: backend.setStatus(statusField.text)
+                            }
+                            PanelButton {
+                                id: setStatusButton
+                                objectName: "setStatusButton"
+                                text: qsTr("Set status")
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.setStatus(statusField.text)
+                            }
+                        }
+                    }
+
                     PlainLabel {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
                         text: qsTr("Your secret key is stored only on this computer. Back it up somewhere safe.")
                         color: win.muted
                         font.pixelSize: win.fontSize("body", 12)
+                    }
+                }
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: backend.hasIdentity && backend.mutedAuthors.length > 0
+                    text: qsTr("Muted authors")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+                Repeater {
+                    model: backend.hasIdentity ? backend.mutedAuthors : []
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        PlainLabel {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: modelData.displayName || modelData.shortNpub || ""
+                            font.pixelSize: win.fontSize("body", 12)
+                        }
+                        PanelButton {
+                            objectName: "unmuteAuthorButton"
+                            text: qsTr("Unmute")
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.toggleMutePubkey(modelData.pubkey || "")
+                        }
                     }
                 }
 
@@ -2569,6 +2965,12 @@ ApplicationWindow {
                         { keys: "T", action: qsTr("Switch between your feed and the public timeline") },
                         { keys: "U", action: qsTr("View the selected note's author timeline") },
                         { keys: "Shift+R", action: qsTr("Reply to the selected note") },
+                        { keys: "Shift+C", action: qsTr("Comment on the selected note (NIP-22)") },
+                        { keys: "B", action: qsTr("Bookmark or unbookmark the selected note (NIP-51)") },
+                        { keys: "Shift+B", action: qsTr("Show or leave bookmarks") },
+                        { keys: "H", action: qsTr("Highlight the selected note (NIP-84)") },
+                        { keys: "X", action: qsTr("Mute or unmute the selected author (NIP-51)") },
+                        { keys: "E", action: qsTr("Report the selected note (NIP-56)") },
                         { keys: "C", action: qsTr("Copy the selected note's text") },
                         { keys: "/", action: qsTr("Search notes on relays (NIP-50)") },
                         { keys: "M", action: qsTr("Send a private message to the author") },

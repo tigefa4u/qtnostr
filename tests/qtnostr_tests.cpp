@@ -1663,6 +1663,291 @@ private slots:
         QVERIFY(backend.relayListPublished());
     }
 
+    void newNipsPublishListsReportsCommentsAndCache() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        const QByteArray me = keyOf('\x10');
+        const QByteArray alice = keyOf('\x21');
+        const QByteArray bob = keyOf('\x31');
+        const QString alicePubkey = pubkeyOf(alice);
+        const QString bobPubkey = pubkeyOf(bob);
+        QVERIFY(backend.importIdentity(encodeNsec(me)));
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("identity-")));
+
+        auto findNote = [&backend](const QString &id) -> QVariantMap {
+            for (const QVariant &value : backend.notes()) {
+                const QVariantMap note = value.toMap();
+                if (note.value("id").toString() == id)
+                    return note;
+            }
+            return {};
+        };
+        auto selectId = [&backend](const QString &id) {
+            const QVariantList notes = backend.notes();
+            for (int i = 0; i < notes.size(); ++i) {
+                if (notes.at(i).toMap().value("id").toString() == id) {
+                    backend.selectIndex(i);
+                    return;
+                }
+            }
+        };
+
+        const Event note = Event::createSigned(1, "hello highlight", {}, alice, 3000);
+        const Event aliceStatus = Event::createSigned(
+            30315, "At lunch", {{"d", "general"}, {"r", "https://example.com/status"}}, alice, 3050);
+        backend.ingestEvent(note.toJson());
+        backend.ingestEvent(aliceStatus.toJson());
+        QTRY_COMPARE(backend.noteCount(), 1);
+        QCOMPARE(backend.profileFor(alicePubkey).value("status").toString(), QString("At lunch"));
+        QCOMPARE(backend.profileFor(alicePubkey).value("statusUrl").toString(), QString("https://example.com/status"));
+
+        // NIP-51 bookmarks: publish a kind 10003 list, filter, and clear the filter.
+        selectId(note.id);
+        QVERIFY(backend.toggleBookmark());
+        QTRY_VERIFY(!relay.eventOfKind(10003).isEmpty());
+        bool ok = false;
+        Event bookmarkEvent = Event::fromJson(relay.eventOfKind(10003), &ok);
+        QVERIFY(ok);
+        QVERIFY(bookmarkEvent.verifySignature());
+        bool bookmarkedTag = false;
+        for (const QStringList &tag : bookmarkEvent.tags)
+            bookmarkedTag = bookmarkedTag || (tag.size() >= 2 && tag.first() == "e" && tag.at(1) == note.id);
+        QVERIFY(bookmarkedTag);
+        selectId(note.id);
+        QVERIFY(backend.selectedNote().value("bookmarked").toBool());
+        backend.showBookmarks();
+        QVERIFY(backend.bookmarkMode());
+        QCOMPARE(backend.noteCount(), 1);
+        QCOMPARE(backend.notes().first().toMap().value("id").toString(), note.id);
+        backend.clearBookmarks();
+        QVERIFY(!backend.bookmarkMode());
+
+        // NIP-51 mutes: kind 10000 list hides the author's notes from the feed.
+        QVERIFY(backend.toggleMutePubkey(alicePubkey));
+        QTRY_VERIFY(!relay.eventOfKind(10000).isEmpty());
+        Event muteEvent = Event::fromJson(relay.eventOfKind(10000), &ok);
+        QVERIFY(ok);
+        QVERIFY(muteEvent.verifySignature());
+        bool mutedTag = false;
+        for (const QStringList &tag : muteEvent.tags)
+            mutedTag = mutedTag || (tag.size() >= 2 && tag.first() == "p" && tag.at(1) == alicePubkey);
+        QVERIFY(mutedTag);
+        QVERIFY(backend.isMuted(alicePubkey));
+        QCOMPARE(backend.mutedAuthors().size(), 1);
+        QCOMPARE(backend.noteCount(), 0);
+        QVERIFY(!backend.toggleMutePubkey(backend.pubkey()));
+        QVERIFY(backend.toggleMutePubkey(alicePubkey));
+        QTRY_COMPARE(backend.noteCount(), 1);
+
+        // NIP-56 report.
+        selectId(note.id);
+        QVERIFY(backend.reportSelected("spam", "unsolicited"));
+        QTRY_VERIFY(!relay.eventOfKind(1984).isEmpty());
+        Event report = Event::fromJson(relay.eventOfKind(1984), &ok);
+        QVERIFY(ok);
+        QVERIFY(report.verifySignature());
+        QCOMPARE(report.content, QString("unsolicited"));
+        bool reportTarget = false, reportReason = false, reportAuthor = false;
+        for (const QStringList &tag : report.tags) {
+            reportTarget = reportTarget || (tag.size() >= 2 && tag.first() == "e" && tag.at(1) == note.id);
+            reportReason = reportReason || (tag.size() >= 3 && tag.first() == "e" && tag.at(2) == "spam");
+            reportAuthor = reportAuthor || (tag.size() >= 2 && tag.first() == "p" && tag.at(1) == alicePubkey);
+        }
+        QVERIFY(reportTarget);
+        QVERIFY(reportReason);
+        QVERIFY(reportAuthor);
+
+        // NIP-84 highlight.
+        selectId(note.id);
+        QVERIFY(backend.highlightNote());
+        QTRY_VERIFY(!relay.eventOfKind(9802).isEmpty());
+        Event highlight = Event::fromJson(relay.eventOfKind(9802), &ok);
+        QVERIFY(ok);
+        QVERIFY(highlight.verifySignature());
+        QCOMPARE(highlight.content, QString("hello highlight"));
+        bool highlightTarget = false;
+        for (const QStringList &tag : highlight.tags)
+            highlightTarget = highlightTarget || (tag.size() >= 2 && tag.first() == "e" && tag.at(1) == note.id);
+        QVERIFY(highlightTarget);
+
+        // NIP-22 comment with NIP-70 protected tag.
+        selectId(note.id);
+        QVERIFY(backend.startComment());
+        QCOMPARE(backend.commentTarget().value("id").toString(), note.id);
+        QSignalSpy commentSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote("Great note", "", false, true));
+        QTRY_COMPARE_WITH_TIMEOUT(commentSpy.count(), 1, 5000);
+        QCOMPARE(commentSpy.first().at(0).toBool(), true);
+        QVERIFY(backend.commentTarget().isEmpty());
+        Event comment = Event::fromJson(relay.eventOfKind(1111), &ok);
+        QVERIFY(ok);
+        QVERIFY(comment.verifySignature());
+        QCOMPARE(comment.content, QString("Great note"));
+        bool upperE = false, upperK = false, upperP = false, lowerE = false, lowerK = false,
+             lowerP = false, protectedTag = false;
+        for (const QStringList &tag : comment.tags) {
+            if (tag.size() >= 2 && tag.first() == "E" && tag.at(1) == note.id)
+                upperE = true;
+            if (tag.size() >= 2 && tag.first() == "K" && tag.at(1) == "1")
+                upperK = true;
+            if (tag.size() >= 2 && tag.first() == "P" && tag.at(1) == alicePubkey)
+                upperP = true;
+            if (tag.size() >= 2 && tag.first() == "e" && tag.at(1) == note.id)
+                lowerE = true;
+            if (tag.size() >= 2 && tag.first() == "k" && tag.at(1) == "1")
+                lowerK = true;
+            if (tag.size() >= 2 && tag.first() == "p" && tag.at(1) == alicePubkey)
+                lowerP = true;
+            if (tag.size() == 1 && tag.first() == "-")
+                protectedTag = true;
+        }
+        QVERIFY(upperE);
+        QVERIFY(upperK);
+        QVERIFY(upperP);
+        QVERIFY(lowerE);
+        QVERIFY(lowerK);
+        QVERIFY(lowerP);
+        QVERIFY(protectedTag);
+        QVERIFY(backend.selectedNote().value("protected").toBool());
+        QCOMPARE(backend.selectedNote().value("rootId").toString(), note.id);
+
+        // NIP-70 protected publish is allowed for our own key; inbound is dropped.
+        QSignalSpy publishSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote("protected note", "", false, true));
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy.count(), 1, 5000);
+        QCOMPARE(publishSpy.first().at(0).toBool(), true);
+        Event published = Event::fromJson(relay.eventOfKind(1), &ok);
+        QVERIFY(ok);
+        bool ownProtected = false;
+        for (const QStringList &tag : published.tags)
+            ownProtected = ownProtected || (tag.size() == 1 && tag.first() == "-");
+        QVERIFY(ownProtected);
+        QVERIFY(backend.selectedNote().value("protected").toBool());
+        const int beforeProtected = backend.noteCount();
+        const Event inboundProtected = Event::createSigned(1, "inbound protected", {{"-", ""}}, alice, 3999);
+        backend.ingestEvent(inboundProtected.toJson());
+        QCOMPARE(backend.noteCount(), beforeProtected);
+        QVERIFY(findNote(inboundProtected.id).isEmpty());
+
+        // NIP-38 status publish reuses the author's d=general replaceable status.
+        QVERIFY(backend.setStatus("Building qtnostr"));
+        QTRY_VERIFY(!relay.eventOfKind(30315).isEmpty());
+        Event ownStatus = Event::fromJson(relay.eventOfKind(30315), &ok);
+        QVERIFY(ok);
+        QVERIFY(ownStatus.verifySignature());
+        QCOMPARE(ownStatus.content, QString("Building qtnostr"));
+        QCOMPARE(backend.identityProfile().value("status").toString(), QString("Building qtnostr"));
+        QTest::qWait(50);
+
+        // NIP-58 badge definition, award, and profile badge list.
+        const QString badgeAddress = QStringLiteral("30009:") + alicePubkey + QStringLiteral(":bravery");
+        const Event badgeDef = Event::createSigned(
+            30009, "",
+            {{"d", "bravery"}, {"name", "Bravery"}, {"image", "https://example.com/badge.png"}},
+            alice, 4100);
+        const Event badgeAward = Event::createSigned(
+            8, "", {{"a", badgeAddress}, {"p", bobPubkey}}, alice, 4200);
+        const Event badgeList = Event::createSigned(
+            10008, "", {{"a", badgeAddress}, {"e", badgeAward.id}}, bob, 4300);
+        backend.ingestEvent(badgeDef.toJson());
+        backend.ingestEvent(badgeAward.toJson());
+        backend.ingestEvent(badgeList.toJson());
+        const QVariantList badges = backend.profileFor(bobPubkey).value("badges").toList();
+        QCOMPARE(badges.size(), 1);
+        QCOMPARE(badges.first().toMap().value("name").toString(), QString("Bravery"));
+        QCOMPARE(badges.first().toMap().value("image").toString(), QString("https://example.com/badge.png"));
+
+        // NIP-84 highlight source metadata.
+        const Event highlightNote = Event::createSigned(
+            9802, "quoted line",
+            {{"e", note.id}, {"p", alicePubkey}, {"context", "the paragraph"}}, bob, 4400);
+        backend.ingestEvent(highlightNote.toJson());
+        const QVariantMap highlightSource = findNote(highlightNote.id).value("highlightSource").toMap();
+        QCOMPARE(highlightSource.value("type").toString(), QString("e"));
+        QCOMPARE(highlightSource.value("value").toString(), note.id);
+        QCOMPARE(highlightSource.value("context").toString(), QString("the paragraph"));
+        QCOMPARE(highlightSource.value("pubkey").toString(), alicePubkey);
+        QCOMPARE(highlightSource.value("uri").toString(), QString("nostr:") + encodeNote(hexToBytes(note.id)));
+
+        // NIP-48 bridge metadata.
+        const Event bridged = Event::createSigned(
+            1, "from elsewhere", {{"proxy", "https://example.com/status/1", "activitypub"}}, alice, 4500);
+        backend.ingestEvent(bridged.toJson());
+        const QVariantMap bridge = findNote(bridged.id).value("bridgedFrom").toMap();
+        QCOMPARE(bridge.value("protocol").toString(), QString("activitypub"));
+        QCOMPARE(bridge.value("url").toString(), QString("https://example.com/status/1"));
+
+        // NIP-94 file metadata and media extraction.
+        const Event file = Event::createSigned(
+            1063, "",
+            {{"url", "https://example.com/file.png"}, {"m", "image/png"}, {"x", "abc123"},
+             {"size", "1234"}, {"summary", "A file"}, {"image", "https://example.com/file.png"},
+             {"alt", "file alt"}},
+            alice, 4600);
+        backend.ingestEvent(file.toJson());
+        const QVariantMap fileNote = findNote(file.id);
+        const QVariantMap fileMeta = fileNote.value("file").toMap();
+        QCOMPARE(fileMeta.value("url").toString(), QString("https://example.com/file.png"));
+        QCOMPARE(fileMeta.value("mime").toString(), QString("image/png"));
+        QCOMPARE(fileMeta.value("hash").toString(), QString("abc123"));
+        QCOMPARE(fileMeta.value("size").toString(), QString("1234"));
+        QCOMPARE(fileMeta.value("summary").toString(), QString("A file"));
+        QCOMPARE(fileMeta.value("image").toString(), QString("https://example.com/file.png"));
+        QCOMPARE(fileNote.value("media").toList().size(), 1);
+        QCOMPARE(fileNote.value("media").toList().first().toMap().value("kind").toString(), QString("image"));
+
+        // NIP-68 picture and NIP-71 addressable video replace older versions.
+        const Event picture = Event::createSigned(
+            20, "",
+            {{"imeta", "url https://example.com/pic.jpg", "m image/jpeg", "alt Pic"}}, alice, 4700);
+        backend.ingestEvent(picture.toJson());
+        QCOMPARE(findNote(picture.id).value("media").toList().size(), 1);
+        const Event video1 = Event::createSigned(
+            34235, "first video",
+            {{"d", "clip"}, {"imeta", "url https://example.com/clip.mp4", "m video/mp4"}}, alice, 4800);
+        const Event video2 = Event::createSigned(
+            34235, "second video",
+            {{"d", "clip"}, {"imeta", "url https://example.com/clip2.mp4", "m video/mp4"}}, alice, 4900);
+        backend.ingestEvent(video1.toJson());
+        backend.ingestEvent(video2.toJson());
+        QVERIFY(findNote(video1.id).isEmpty());
+        const QVariantMap latestVideo = findNote(video2.id);
+        QCOMPARE(latestVideo.value("content").toString(), QString("second video"));
+        QCOMPARE(latestVideo.value("media").toList().first().toMap().value("kind").toString(), QString("video"));
+
+        // Restart: cached lists, status, and badge metadata survive.
+        QVERIFY(backend.toggleMutePubkey(alicePubkey));
+        QTRY_VERIFY(backend.isMuted(alicePubkey));
+        QTest::qWait(100);
+        backend.flushState();
+        {
+            Backend restoring(dir.path() + "/config", dir.path() + "/state");
+            QCOMPARE(restoring.pubkey(), pubkeyOf(me));
+            QVERIFY(restoring.isMuted(alicePubkey));
+            QCOMPARE(restoring.identityProfile().value("status").toString(), QString("Building qtnostr"));
+            QCOMPARE(restoring.profileFor(bobPubkey).value("badges").toList().size(), 1);
+            restoring.showBookmarks();
+            bool foundBookmarked = false;
+            for (const QVariant &value : restoring.notes()) {
+                const QVariantMap restored = value.toMap();
+                if (restored.value("id").toString() == note.id) {
+                    foundBookmarked = true;
+                    QVERIFY(restored.value("bookmarked").toBool());
+                    QVERIFY(restored.value("muted").toBool());
+                }
+            }
+            QVERIFY(foundBookmarked);
+        }
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -2488,6 +2773,203 @@ private slots:
         QTRY_COMPARE(detailAvatar->property("initial").toString(), QStringLiteral("B"));
         QVERIFY(detailAvatar->property("source").toString().isEmpty());
         QVERIFY(!detailAvatar->property("imageLoaded").toBool());
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowExposesNewNipActionsAndMetadata() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+        const QByteArray me = keyOf('\x10');
+        const QByteArray alice = keyOf('\x21');
+        const QByteArray bob = keyOf('\x32');
+        const QString alicePubkey = pubkeyOf(alice);
+        const QString bobPubkey = pubkeyOf(bob);
+        QVERIFY(backend.importIdentity(encodeNsec(me)));
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("identity-")));
+
+        const Event aliceNote = Event::createSigned(1, "hello actions", {}, alice, 3000);
+        const Event highlightNote = Event::createSigned(
+            9802, "quoted line",
+            {{"e", aliceNote.id}, {"p", alicePubkey}, {"context", "the paragraph"}}, bob, 3100);
+        const Event bridgedNote = Event::createSigned(
+            1, "from elsewhere", {{"proxy", "https://example.com/status/1", "activitypub"}}, alice, 3200);
+        const Event fileNote = Event::createSigned(
+            1063, "",
+            {{"url", "https://example.com/file.txt"}, {"m", "text/plain"}, {"summary", "A file"}},
+            alice, 3300);
+        backend.ingestEvent(aliceNote.toJson());
+        backend.ingestEvent(highlightNote.toJson());
+        backend.ingestEvent(bridgedNote.toJson());
+        backend.ingestEvent(fileNote.toJson());
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        backend.ingestEvent(Event::createSigned(
+            30315, "Out today", {{"d", "general"}, {"r", "https://example.com/status"}}, alice, 1200).toJson());
+        const QString badgeAddress = QStringLiteral("30009:") + bobPubkey + QStringLiteral(":helper");
+        const Event badgeDef = Event::createSigned(
+            30009, "", {{"d", "helper"}, {"name", "Helper"}}, bob, 1300);
+        const Event badgeAward = Event::createSigned(
+            8, "", {{"a", badgeAddress}, {"p", alicePubkey}}, bob, 1400);
+        const Event badgeList = Event::createSigned(
+            10008, "", {{"a", badgeAddress}, {"e", badgeAward.id}}, alice, 1500);
+        backend.ingestEvent(badgeDef.toJson());
+        backend.ingestEvent(badgeAward.toJson());
+        backend.ingestEvent(badgeList.toJson());
+        QTRY_COMPARE(backend.noteCount(), 4);
+
+        auto selectId = [&backend](const QString &id) {
+            const QVariantList notes = backend.notes();
+            for (int i = 0; i < notes.size(); ++i) {
+                if (notes.at(i).toMap().value("id").toString() == id) {
+                    backend.selectIndex(i);
+                    return true;
+                }
+            }
+            return false;
+        };
+        QVERIFY(selectId(aliceNote.id));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *bookmarkButton = item(window->contentItem(), "bookmarkButton");
+        auto *commentButton = item(window->contentItem(), "commentButton");
+        auto *highlightButton = item(window->contentItem(), "highlightButton");
+        auto *muteButton = item(window->contentItem(), "muteButton");
+        auto *reportButton = item(window->contentItem(), "reportButton");
+        QVERIFY(bookmarkButton);
+        QVERIFY(commentButton);
+        QVERIFY(highlightButton);
+        QVERIFY(muteButton);
+        QVERIFY(reportButton);
+        QTRY_VERIFY(bookmarkButton->isVisible());
+        QTRY_VERIFY(commentButton->isVisible());
+        QTRY_VERIFY(highlightButton->isVisible());
+        QTRY_VERIFY(muteButton->isVisible());
+        QTRY_VERIFY(reportButton->isVisible());
+
+        // NIP-56 report dialog sends the selected reason and comment.
+        QVERIFY(QMetaObject::invokeMethod(reportButton, "clicked"));
+        auto *reportDialog = window->findChild<QObject *>("reportDialog");
+        QVERIFY(reportDialog);
+        QTRY_VERIFY(reportDialog->property("opened").toBool());
+        auto *reasonButton = item(window->contentItem(), "reportReason_spam");
+        QVERIFY(reasonButton);
+        QVERIFY(QMetaObject::invokeMethod(reasonButton, "clicked"));
+        QTRY_COMPARE(reportDialog->property("reason").toString(), QStringLiteral("spam"));
+        auto *reportField = item(window->contentItem(), "reportCommentField");
+        QVERIFY(reportField);
+        reportField->setProperty("text", QStringLiteral("unsolicited"));
+        auto *sendReportButton = item(window->contentItem(), "sendReportButton");
+        QVERIFY(sendReportButton);
+        QVERIFY(QMetaObject::invokeMethod(sendReportButton, "clicked"));
+        QTRY_VERIFY(!reportDialog->property("opened").toBool());
+        QTRY_VERIFY(!relay.eventOfKind(1984).isEmpty());
+        const auto reportEvent = Event::fromJson(relay.eventOfKind(1984));
+        QCOMPARE(reportEvent.content, QStringLiteral("unsolicited"));
+        QTest::qWait(50);
+
+        // NIP-22 comment opens the composer with a protected toggle.
+        QVERIFY(QMetaObject::invokeMethod(commentButton, "clicked"));
+        auto *composeDialog = window->findChild<QObject *>("composeDialog");
+        QVERIFY(composeDialog);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        QTRY_VERIFY(composeDialog->property("isComment").toBool());
+        QCOMPARE(backend.commentTarget().value("id").toString(), aliceNote.id);
+        auto *protectedButton = item(window->contentItem(), "protectedButton");
+        QVERIFY(protectedButton);
+        QTRY_VERIFY(protectedButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(protectedButton, "clicked"));
+        QTRY_VERIFY(composeDialog->property("protectedEvent").toBool());
+        QVERIFY(protectedButton->property("highlighted").toBool());
+        auto *cancelComposeButton = item(window->contentItem(), "cancelComposeButton");
+        QVERIFY(cancelComposeButton);
+        QVERIFY(QMetaObject::invokeMethod(cancelComposeButton, "clicked"));
+        QTRY_VERIFY(!composeDialog->property("opened").toBool());
+        QTRY_VERIFY(backend.commentTarget().isEmpty());
+
+        // NIP-84 highlight and NIP-51 bookmark action buttons publish.
+        QVERIFY(QMetaObject::invokeMethod(highlightButton, "clicked"));
+        QTRY_VERIFY(!relay.eventOfKind(9802).isEmpty());
+        QTest::qWait(50);
+        QVERIFY(QMetaObject::invokeMethod(bookmarkButton, "clicked"));
+        QTRY_VERIFY(!relay.eventOfKind(10003).isEmpty());
+        QTRY_COMPARE(bookmarkButton->property("text").toString(), QStringLiteral("Bookmarked"));
+        QTest::qWait(50);
+
+        // The profile dialog shows NIP-38 status and NIP-58 badges.
+        auto *profileDialog = window->findChild<QObject *>("profileDialog");
+        QVERIFY(profileDialog);
+        QTest::keyClick(window, 'P');
+        QTRY_VERIFY(profileDialog->property("opened").toBool());
+        auto *profileStatus = item(window->contentItem(), "profileStatus");
+        QVERIFY(profileStatus);
+        QTRY_VERIFY(profileStatus->isVisible());
+        QCOMPARE(profileStatus->property("text").toString(), QStringLiteral("Status: Out today"));
+        auto *profileBadges = item(window->contentItem(), "profileBadges");
+        QVERIFY(profileBadges);
+        QTRY_VERIFY(profileBadges->isVisible());
+        auto *badgeName = item(window->contentItem(), "badgeName");
+        QVERIFY(badgeName);
+        QCOMPARE(badgeName->property("text").toString(), QStringLiteral("Helper"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!profileDialog->property("opened").toBool());
+
+        // NoteBody renders highlight source, bridge, and file cards.
+        QVERIFY(selectId(highlightNote.id));
+        auto *highlightCard = item(window->contentItem(), "highlightSourceCard");
+        QVERIFY(highlightCard);
+        QTRY_VERIFY(highlightCard->isVisible());
+        QVERIFY(selectId(bridgedNote.id));
+        auto *bridgedFrom = item(window->contentItem(), "bridgedFrom");
+        QVERIFY(bridgedFrom);
+        QTRY_VERIFY(bridgedFrom->isVisible());
+        QCOMPARE(bridgedFrom->property("text").toString(), QStringLiteral("Bridged from activitypub"));
+        QVERIFY(selectId(fileNote.id));
+        auto *fileCard = item(window->contentItem(), "fileCard");
+        QVERIFY(fileCard);
+        QTRY_VERIFY(fileCard->isVisible());
+
+        // NIP-51 mute action publishes and hides the author's notes.
+        QVERIFY(selectId(aliceNote.id));
+        auto *muteButtonAgain = item(window->contentItem(), "muteButton");
+        QVERIFY(muteButtonAgain);
+        QTRY_VERIFY(muteButtonAgain->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(muteButtonAgain, "clicked"));
+        QTRY_VERIFY(!relay.eventOfKind(10000).isEmpty());
+        QTRY_VERIFY(backend.isMuted(alicePubkey));
+        QTRY_COMPARE(backend.noteCount(), 2);
+        bool foundBobHighlight = false;
+        for (const QVariant &value : backend.notes()) {
+            const QVariantMap note = value.toMap();
+            QVERIFY(note.value("pubkey").toString() != alicePubkey);
+            foundBobHighlight = foundBobHighlight || note.value("id").toString() == highlightNote.id;
+        }
+        QVERIFY(foundBobHighlight);
+
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

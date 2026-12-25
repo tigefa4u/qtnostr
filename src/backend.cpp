@@ -47,9 +47,24 @@ constexpr int kDeletionKind = 5;
 constexpr int kRepostKind = 6;
 constexpr int kGenericRepostKind = 16;
 constexpr int kReactionKind = 7;
+constexpr int kBadgeAwardKind = 8;
+constexpr int kPictureKind = 20;
+constexpr int kVideoKind = 21;
+constexpr int kShortVideoKind = 22;
 constexpr int kCommentKind = 1111;
+constexpr int kFileMetadataKind = 1063;
+constexpr int kReportKind = 1984;
+constexpr int kHighlightKind = 9802;
+constexpr int kMuteListKind = 10000;
+constexpr int kBookmarkListKind = 10003;
+constexpr int kProfileBadgesKind = 10008;
 constexpr int kLongFormKind = 30023;
 constexpr int kEmojiKind = 30030;
+constexpr int kBadgeDefinitionKind = 30009;
+constexpr int kBadgeSetKind = 30008;
+constexpr int kStatusKind = 30315;
+constexpr int kAddressableVideoKind = 34235;
+constexpr int kAddressableShortVideoKind = 34236;
 constexpr int kRelayListKind = 10002;
 constexpr int kDmInboxKind = 10050;
 constexpr int kAuthKind = 22242;
@@ -105,6 +120,33 @@ QList<QStringList> tagsFromJson(const QJsonValue &value) {
             tags << tag;
     }
     return tags;
+}
+
+bool isAddressableKind(int kind) {
+    return kind >= kAddressableKindMin && kind < kAddressableKindMax;
+}
+
+bool isFeedKind(int kind) {
+    return kind == kNoteKind || kind == kCommentKind || kind == kLongFormKind
+           || kind == kHighlightKind || kind == kPictureKind || kind == kVideoKind
+           || kind == kShortVideoKind || kind == kAddressableVideoKind
+           || kind == kAddressableShortVideoKind || kind == kFileMetadataKind;
+}
+
+bool hasProtectedTag(const QList<QStringList> &tags) {
+    for (const QStringList &tag : tags) {
+        if (!tag.isEmpty() && tag.first() == QLatin1String("-"))
+            return true;
+    }
+    return false;
+}
+
+QString exactTagValue(const QList<QStringList> &tags, const QString &name) {
+    for (const QStringList &tag : tags) {
+        if (tag.size() >= 2 && tag.first() == name)
+            return tag.at(1).trimmed();
+    }
+    return {};
 }
 
 bool isHttpUrl(const QString &text, QUrl *urlOut = nullptr) {
@@ -707,7 +749,9 @@ QString mediaKindFor(const QUrl &url, const QString &mime) {
     return {};
 }
 
-QVariantList noteMedia(const QList<QStringList> &tags, const QString &content) {
+QString firstTagValue(const QList<QStringList> &tags, const QString &name);
+
+QVariantList noteMedia(const QList<QStringList> &tags, const QString &content, int kind = 0) {
     QVariantList result;
     QHash<QString, int> indexByUrl;
     const auto addMedia = [&](const QString &rawUrl, const QString &mime, const QString &alt,
@@ -762,6 +806,14 @@ QVariantList noteMedia(const QList<QStringList> &tags, const QString &content) {
         addMedia(fields.value(QStringLiteral("url")), fields.value(QStringLiteral("m")),
                  fields.value(QStringLiteral("alt")), fields.value(QStringLiteral("dim")));
     }
+    if (kind == kFileMetadataKind) {
+        const QString url = firstTagValue(tags, QStringLiteral("url"));
+        const QString mime = firstTagValue(tags, QStringLiteral("m"));
+        const QString alt = firstTagValue(tags, QStringLiteral("alt"));
+        const QString dim = firstTagValue(tags, QStringLiteral("dim"));
+        if (!url.isEmpty())
+            addMedia(url, mime, alt, dim);
+    }
     for (const QString &url : extractHttpUrls(content))
         addMedia(url, {}, {}, {});
     return result;
@@ -773,15 +825,6 @@ QString firstTagValue(const QList<QStringList> &tags, const QString &name) {
             return tag.at(1).trimmed();
     }
     return {};
-}
-
-QStringList tagValues(const QList<QStringList> &tags, const QString &name) {
-    QStringList values;
-    for (const QStringList &tag : tags) {
-        if (tag.size() >= 2 && tag.first().compare(name, Qt::CaseInsensitive) == 0)
-            values << tag.at(1).trimmed();
-    }
-    return values;
 }
 
 // NIP-40: `expiration` is a unix timestamp after which the event should be dropped.
@@ -881,6 +924,14 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     m_verifyTimer.setSingleShot(true);
     m_verifyTimer.setInterval(1200);
     connect(&m_verifyTimer, &QTimer::timeout, this, &Backend::runVerification);
+
+    m_badgeTimer.setSingleShot(true);
+    m_badgeTimer.setInterval(250);
+    connect(&m_badgeTimer, &QTimer::timeout, this, &Backend::requestBadgeAssets);
+
+    m_statusTimer.setSingleShot(true);
+    m_statusTimer.setInterval(300);
+    connect(&m_statusTimer, &QTimer::timeout, this, &Backend::requestStatuses);
 
     m_emojiTimer.setSingleShot(true);
     m_emojiTimer.setInterval(400);
@@ -1111,7 +1162,12 @@ void Backend::loadState() {
                 continue;
             m_linkPreviews.insert(url, preview);
         }
+        m_muteTags = tagsFromJson(object.value(QStringLiteral("muteTags")));
+        m_muteAt = static_cast<qint64>(object.value(QStringLiteral("muteAt")).toDouble());
+        m_bookmarkItems = tagsFromJson(object.value(QStringLiteral("bookmarkItems")));
+        m_bookmarkAt = static_cast<qint64>(object.value(QStringLiteral("bookmarkAt")).toDouble());
     }
+    reindexLoadedEvents();
     loadContactsFor(m_pubkey);
     rebuildFeed();
 }
@@ -1235,6 +1291,10 @@ void Backend::saveStateNow() {
     cache.insert(QStringLiteral("relayList"), relayListArray);
     cache.insert(QStringLiteral("relayListAt"), m_relayListAt);
     cache.insert(QStringLiteral("nip05"), verifiedObject);
+    cache.insert(QStringLiteral("muteTags"), tagsToJson(m_muteTags));
+    cache.insert(QStringLiteral("muteAt"), static_cast<double>(m_muteAt));
+    cache.insert(QStringLiteral("bookmarkItems"), tagsToJson(m_bookmarkItems));
+    cache.insert(QStringLiteral("bookmarkAt"), static_cast<double>(m_bookmarkAt));
     cache.insert(QStringLiteral("profiles"), profileArray);
     cache.insert(QStringLiteral("linkPreviews"), previewArray);
     writeFile(statePath(m_stateDirectory, QStringLiteral("cache.json")),
@@ -1309,6 +1369,8 @@ bool Backend::generateIdentity() {
     m_pubkey = nostr::bytesToHex(pubkey);
     m_publicMode = false;
     m_error.clear();
+    clearIdentityLists();
+    reindexLoadedEvents();
     loadContactsFor(m_pubkey);
     rebuildFeed();
     scheduleStateSave();
@@ -1355,6 +1417,8 @@ bool Backend::importIdentity(const QString &text) {
     m_pubkey = pubkey;
     m_publicMode = false;
     m_error.clear();
+    clearIdentityLists();
+    reindexLoadedEvents();
     loadContactsFor(m_pubkey);
     rebuildFeed();
     scheduleStateSave();
@@ -1380,6 +1444,7 @@ void Backend::logout() {
     if (hadTimeline)
         emit timelineChanged();
     cancelReply();
+    clearIdentityLists();
     m_follows.clear();
     m_contactTags.clear();
     m_contactContent.clear();
@@ -1420,18 +1485,22 @@ void Backend::browsePublic() {
     m_hashtagFilter.clear();
     const bool hadTimeline = !m_timelinePubkey.isEmpty();
     m_timelinePubkey.clear();
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
     emit modeChanged();
     if (hadHashtag)
         emit hashtagChanged();
     if (hadTimeline)
         emit timelineChanged();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
     rebuildFeed();
     if (m_started)
         subscribePublic();
 }
 
 void Backend::leavePublic() {
-    if (!m_publicMode && m_hashtagFilter.isEmpty() && m_timelinePubkey.isEmpty())
+    if (!m_publicMode && m_hashtagFilter.isEmpty() && m_timelinePubkey.isEmpty() && !m_bookmarkMode)
         return;
     cancelPendingOperations();
     m_publicMode = false;
@@ -1439,11 +1508,15 @@ void Backend::leavePublic() {
     m_hashtagFilter.clear();
     const bool hadTimeline = !m_timelinePubkey.isEmpty();
     m_timelinePubkey.clear();
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
     emit modeChanged();
     if (hadHashtag)
         emit hashtagChanged();
     if (hadTimeline)
         emit timelineChanged();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
     rebuildFeed();
     if (m_started) {
         if (hasIdentity())
@@ -1468,7 +1541,8 @@ void Backend::subscribeIdentity() {
     ++m_subSerial;
     QJsonObject filter;
     filter.insert(QStringLiteral("authors"), QJsonArray{m_pubkey});
-    filter.insert(QStringLiteral("kinds"), QJsonArray{kContactsKind, kProfileKind});
+    filter.insert(QStringLiteral("kinds"),
+                  QJsonArray{kContactsKind, kProfileKind, kMuteListKind, kBookmarkListKind});
     filter.insert(QStringLiteral("limit"), kContactFetchLimit);
     replaceSubscription(m_identitySubId, QStringLiteral("identity-%1").arg(m_subSerial), filter);
     QJsonObject dmInbox;
@@ -1503,6 +1577,10 @@ void Backend::subscribeIdentity() {
 }
 
 void Backend::subscribePublic() {
+    if (m_bookmarkMode) {
+        subscribeBookmarks();
+        return;
+    }
     if (!m_hashtagFilter.isEmpty()) {
         subscribeHashtag();
         return;
@@ -1523,9 +1601,35 @@ void Backend::subscribePublic() {
     if (!authors.isEmpty())
         filter.insert(QStringLiteral("authors"), authors);
     filter.insert(QStringLiteral("kinds"),
-                  QJsonArray{kNoteKind, kLongFormKind, kCommentKind, kRepostKind, kGenericRepostKind});
+                  QJsonArray{kNoteKind, kLongFormKind, kCommentKind, kRepostKind, kGenericRepostKind,
+                             kHighlightKind, kPictureKind, kVideoKind, kShortVideoKind,
+                             kAddressableVideoKind, kAddressableShortVideoKind, kFileMetadataKind});
     filter.insert(QStringLiteral("limit"), kPublicFeedLimit);
     replaceSubscription(m_feedSubId, QStringLiteral("feed-%1").arg(m_subSerial), filter);
+    setLoading(true);
+    m_loadingTimer.start();
+}
+
+void Backend::subscribeBookmarks() {
+    if (!m_bookmarkMode) {
+        subscribePublic();
+        return;
+    }
+    QJsonArray ids;
+    for (const QStringList &tag : std::as_const(m_bookmarkItems)) {
+        if (tag.size() >= 2 && tag.first() == QLatin1String("e"))
+            ids.append(tag.at(1).toLower());
+    }
+    ++m_subSerial;
+    QJsonObject filter;
+    if (!ids.isEmpty())
+        filter.insert(QStringLiteral("ids"), ids);
+    filter.insert(QStringLiteral("kinds"),
+                  QJsonArray{kNoteKind, kLongFormKind, kCommentKind, kRepostKind, kGenericRepostKind,
+                             kHighlightKind, kPictureKind, kVideoKind, kShortVideoKind,
+                             kAddressableVideoKind, kAddressableShortVideoKind, kFileMetadataKind});
+    filter.insert(QStringLiteral("limit"), kHashtagFeedLimit);
+    replaceSubscription(m_feedSubId, QStringLiteral("bookmarks-%1").arg(m_subSerial), filter);
     setLoading(true);
     m_loadingTimer.start();
 }
@@ -1538,7 +1642,9 @@ void Backend::subscribeHashtag() {
     ++m_subSerial;
     QJsonObject filter;
     filter.insert(QStringLiteral("#t"), QJsonArray{m_hashtagFilter});
-    filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind, kLongFormKind});
+    filter.insert(QStringLiteral("kinds"),
+                  QJsonArray{kNoteKind, kLongFormKind, kHighlightKind, kPictureKind, kVideoKind,
+                             kShortVideoKind});
     filter.insert(QStringLiteral("limit"), kHashtagFeedLimit);
     replaceSubscription(m_feedSubId, QStringLiteral("hashtag-%1").arg(m_subSerial), filter);
     setLoading(true);
@@ -1553,7 +1659,10 @@ void Backend::subscribeUserTimeline() {
     ++m_subSerial;
     QJsonObject filter;
     filter.insert(QStringLiteral("authors"), QJsonArray{m_timelinePubkey});
-    filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind, kLongFormKind, kCommentKind});
+    filter.insert(QStringLiteral("kinds"),
+                  QJsonArray{kNoteKind, kLongFormKind, kCommentKind, kRepostKind, kGenericRepostKind,
+                             kHighlightKind, kPictureKind, kVideoKind, kShortVideoKind,
+                             kAddressableVideoKind, kAddressableShortVideoKind, kFileMetadataKind});
     filter.insert(QStringLiteral("limit"), kUserFeedLimit);
     replaceSubscription(m_feedSubId, QStringLiteral("user-%1").arg(m_subSerial), filter);
     setLoading(true);
@@ -1631,7 +1740,11 @@ void Backend::requestReferencedEvents() {
     m_lastRefSignature = signature;
     replaceSubscription(m_refSubId, QStringLiteral("ref-%1").arg(++m_subSerial),
                         QJsonObject{{QStringLiteral("ids"), ids},
-                                    {QStringLiteral("kinds"), QJsonArray{kNoteKind}},
+                                    {QStringLiteral("kinds"),
+                                     QJsonArray{kNoteKind, kLongFormKind, kCommentKind, kHighlightKind,
+                                                kPictureKind, kVideoKind, kShortVideoKind,
+                                                kAddressableVideoKind, kAddressableShortVideoKind,
+                                                kFileMetadataKind}},
                                     {QStringLiteral("limit"), static_cast<int>(ids.size())}});
 }
 
@@ -1660,7 +1773,7 @@ QVariantList Backend::noteReferences(const QString &content) const {
             continue;
         seen.insert(id);
         const auto it = m_events.constFind(id);
-        if (it == m_events.constEnd() || it->kind != kNoteKind)
+        if (it == m_events.constEnd() || !isFeedKind(it->kind))
             continue;
         const QString name = profileName(it->pubkey);
         QVariantMap reference;
@@ -1688,7 +1801,7 @@ QString Backend::mentionLabel(const NostrMention &mention) const {
     if ((mention.hrp == QLatin1String("note") || mention.hrp == QLatin1String("nevent"))
         && mention.eventId.size() == 32) {
         const auto it = m_events.constFind(nostr::bytesToHex(mention.eventId));
-        if (it != m_events.constEnd() && it->kind == kNoteKind) {
+        if (it != m_events.constEnd() && isFeedKind(it->kind)) {
             const QString name = profileName(it->pubkey);
             if (!name.isEmpty())
                 return QChar(0x2197) + QStringLiteral(" ") + name;
@@ -1842,9 +1955,13 @@ void Backend::openHashtag(const QString &tag) {
         return;
     const bool hadTimeline = !m_timelinePubkey.isEmpty();
     m_timelinePubkey.clear();
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
     m_hashtagFilter = normalized;
     if (hadTimeline)
         emit timelineChanged();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
     emit hashtagChanged();
     rebuildFeed();
     if (m_started)
@@ -1874,9 +1991,13 @@ void Backend::viewUserTimeline(const QString &pubkey) {
         return;
     const bool hadHashtag = !m_hashtagFilter.isEmpty();
     m_hashtagFilter.clear();
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
     m_timelinePubkey = wanted;
     if (hadHashtag)
         emit hashtagChanged();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
     emit timelineChanged();
     rebuildFeed();
     scheduleMetadataRequest();
@@ -2184,6 +2305,8 @@ void Backend::handleEventObject(const QJsonObject &object) {
     const nostr::Event event = nostr::Event::fromJson(object, &ok);
     if (!ok || m_events.contains(event.id) || !event.verifyId() || !event.verifySignature())
         return;
+    if (isProtectedEvent(event) && event.pubkey != m_pubkey)
+        return;
     if (event.kind == kProfileKind)
         ingestProfile(event);
     else if (event.kind == kContactsKind)
@@ -2192,6 +2315,19 @@ void Backend::handleEventObject(const QJsonObject &object) {
         ingestRelayList(event);
     else if (event.kind == kDmInboxKind)
         ingestDmInbox(event);
+    else if (event.kind == kMuteListKind || event.kind == kBookmarkListKind)
+        ingestList(event);
+    else if (event.kind == kBadgeDefinitionKind)
+        ingestBadgeDefinition(event);
+    else if (event.kind == kBadgeAwardKind)
+        ingestBadgeAward(event);
+    else if (event.kind == kProfileBadgesKind)
+        ingestProfileBadges(event);
+    else if (event.kind == kBadgeSetKind) {
+        if (exactTagValue(event.tags, QStringLiteral("d")) == QLatin1String("profile_badges"))
+            ingestProfileBadges(event);
+    } else if (event.kind == kStatusKind)
+        ingestStatus(event);
     else if (event.kind == kNoteKind)
         ingestNote(event);
     else if (event.kind == kRepostKind || event.kind == kGenericRepostKind)
@@ -2214,6 +2350,15 @@ void Backend::handleEventObject(const QJsonObject &object) {
         scheduleStateSave();
         scheduleEmojiRequest();
     }
+    else if (event.kind == kAddressableVideoKind || event.kind == kAddressableShortVideoKind) {
+        if (!shouldReplaceAddressable(event))
+            return;
+        removeAddressableVersions(event);
+        ingestNote(event);
+    }
+    else if (event.kind == kPictureKind || event.kind == kVideoKind || event.kind == kShortVideoKind
+             || event.kind == kHighlightKind || event.kind == kFileMetadataKind)
+        ingestNote(event);
     else if (event.kind == kReactionKind)
         ingestReaction(event);
     else if (event.kind == kDeletionKind)
@@ -2263,6 +2408,7 @@ void Backend::ingestProfile(const nostr::Event &event) {
     if (event.pubkey == m_replyToPubkey)
         emit replyTargetChanged();
     rebuildFeed();
+    emit profileUpdated(event.pubkey);
 }
 
 void Backend::ingestContactList(const nostr::Event &event) {
@@ -2446,19 +2592,22 @@ bool Backend::includeInFeed(const nostr::Event &event) const {
         return false;
     if (m_deleted.contains(event.id) && !m_ownDeletions.contains(event.id))
         return false;
-    const auto isNoteKind = [](int kind) {
-        return kind == kNoteKind || kind == kCommentKind || kind == kLongFormKind;
-    };
+    if (isProtectedEvent(event) && event.pubkey != m_pubkey)
+        return false;
+    if (m_bookmarkMode)
+        return isBookmarkedEvent(event);
     if (!m_hashtagFilter.isEmpty())
-        return event.kind == kNoteKind && eventHasHashtag(event.tags, event.content, m_hashtagFilter);
+        return isFeedKind(event.kind) && eventHasHashtag(event.tags, event.content, m_hashtagFilter);
     if (!m_timelinePubkey.isEmpty())
-        return isNoteKind(event.kind) && event.pubkey.toLower() == m_timelinePubkey;
+        return isFeedKind(event.kind) && event.pubkey.toLower() == m_timelinePubkey;
     if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
         if (m_publicMode || m_pubkey.isEmpty())
             return false;
         return decryptPrivateNote(event).involved;
     }
-    if (!isNoteKind(event.kind) && event.kind != kRepostKind && event.kind != kGenericRepostKind)
+    if (event.pubkey != m_pubkey && m_muted.contains(event.pubkey))
+        return false;
+    if (!isFeedKind(event.kind) && event.kind != kRepostKind && event.kind != kGenericRepostKind)
         return false;
     if (m_publicMode || m_follows.isEmpty())
         return true;
@@ -2514,6 +2663,35 @@ QVariantMap Backend::profileMap(const QString &pubkey) const {
     map.insert(QStringLiteral("followed"), m_follows.contains(key));
     map.insert(QStringLiteral("own"), key == m_pubkey);
     map.insert(QStringLiteral("hasProfile"), hasProfile);
+    const auto status = m_statuses.constFind(key);
+    map.insert(QStringLiteral("status"),
+               status != m_statuses.constEnd() ? status->content : QString());
+    map.insert(QStringLiteral("statusUrl"),
+               status != m_statuses.constEnd() ? status->url : QString());
+    map.insert(QStringLiteral("muted"), m_muted.contains(key));
+    QVariantList badges;
+    const QList<QPair<QString, QString>> pairs = m_profileBadges.value(key);
+    for (const QPair<QString, QString> &pair : pairs) {
+        const auto definition = m_badges.constFind(pair.first);
+        if (definition == m_badges.constEnd())
+            continue;
+        const auto award = m_badgeAwards.constFind(pair.second);
+        if (award != m_badgeAwards.constEnd() && !award->definition.isEmpty()
+            && award->definition != pair.first)
+            continue;
+        QVariantMap badge;
+        badge.insert(QStringLiteral("name"),
+                     definition->name.isEmpty() ? definition->identifier : definition->name);
+        badge.insert(QStringLiteral("image"),
+                     isHttpUrl(definition->image)
+                         ? definition->image.trimmed()
+                         : (isHttpUrl(definition->thumb) ? definition->thumb.trimmed() : QString()));
+        badge.insert(QStringLiteral("description"), definition->description);
+        badge.insert(QStringLiteral("issuer"), definition->issuer);
+        badge.insert(QStringLiteral("award"), pair.second);
+        badges.append(badge);
+    }
+    map.insert(QStringLiteral("badges"), badges);
     return map;
 }
 
@@ -2565,7 +2743,7 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
                                          : tr("Encrypted message");
         const QString content = privateNote.locked ? tr("Couldn't decrypt this message.")
                                                    : privateNote.content;
-        const QVariantList media = privateNote.locked ? QVariantList{} : noteMedia(privateNote.tags, content);
+        const QVariantList media = privateNote.locked ? QVariantList{} : noteMedia(privateNote.tags, content, privateNote.kind);
         map.insert(QStringLiteral("id"), event.id);
         map.insert(QStringLiteral("pubkey"), sender);
         map.insert(QStringLiteral("createdAt"),
@@ -2608,7 +2786,7 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
                }));
     map.insert(QStringLiteral("richContent"), richContentFor(event));
     map.insert(QStringLiteral("references"), noteReferences(event.content));
-    const QVariantList media = noteMedia(event.tags, event.content);
+    const QVariantList media = noteMedia(event.tags, event.content, event.kind);
     map.insert(QStringLiteral("media"), media);
     map.insert(QStringLiteral("linkPreviews"), noteLinkPreviews(event.content, media));
     map.insert(QStringLiteral("links"), extractHttpUrls(event.content));
@@ -2638,6 +2816,18 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     map.insert(QStringLiteral("reactions"), reactionSummary(event.id));
     map.insert(QStringLiteral("longForm"), event.kind == kLongFormKind);
     map.insert(QStringLiteral("comment"), event.kind == kCommentKind);
+    map.insert(QStringLiteral("highlight"), event.kind == kHighlightKind);
+    map.insert(QStringLiteral("highlightSource"), highlightSourceFor(event));
+    map.insert(QStringLiteral("bridgedFrom"), bridgedFromFor(event));
+    map.insert(QStringLiteral("file"), fileMetaFor(event));
+    map.insert(QStringLiteral("protected"), isProtectedEvent(event));
+    map.insert(QStringLiteral("bookmarked"), isBookmarkedEvent(event));
+    map.insert(QStringLiteral("muted"), m_muted.contains(event.pubkey));
+    map.insert(QStringLiteral("rootId"),
+               event.kind == kCommentKind ? exactTagValue(event.tags, QStringLiteral("E")) : QString());
+    const auto status = m_statuses.constFind(event.pubkey);
+    map.insert(QStringLiteral("authorStatus"),
+               status != m_statuses.constEnd() ? status->content : QString());
     const QString repostTarget = repostTargetId(event);
     const bool isRepost = event.kind == kRepostKind || event.kind == kGenericRepostKind;
     map.insert(QStringLiteral("repost"), isRepost);
@@ -2722,6 +2912,7 @@ void Backend::rebuildFeed() {
     m_selected = nextSelected;
     scheduleReferenceRequest();
     scheduleLinkPreviewRequest();
+    scheduleStatusRequest();
     emit notesChanged();
     emit selectionChanged();
 }
@@ -3085,7 +3276,8 @@ bool Backend::sendMessage(const QString &pubkey, const QString &text, const QStr
     return true;
 }
 
-bool Backend::publishNote(const QString &content, const QString &subject, bool sensitive) {
+bool Backend::publishNote(const QString &content, const QString &subject, bool sensitive,
+                          bool protectedEvent) {
     const QString body = content.trimmed();
     if (body.isEmpty()) {
         setError(tr("Nothing to publish yet."));
@@ -3100,13 +3292,17 @@ bool Backend::publishNote(const QString &content, const QString &subject, bool s
         setError(tr("No relays are connected. Check your connection and try again."));
         return false;
     }
-    QList<QStringList> tags = m_replyTags;
+    const bool comment = !m_commentTargetId.isEmpty();
+    QList<QStringList> tags = comment ? m_commentTags : m_replyTags;
     if (!subject.trimmed().isEmpty())
         tags << QStringList{QStringLiteral("subject"), subject.trimmed()};
     if (sensitive)
         tags << QStringList{QStringLiteral("content-warning"), QString()};
+    if (protectedEvent)
+        tags << QStringList{QStringLiteral("-")};
     addComposeTags(body, &tags);
-    const nostr::Event event = nostr::Event::createSigned(kNoteKind, body, tags, m_secret);
+    const int kind = comment ? kCommentKind : kNoteKind;
+    const nostr::Event event = nostr::Event::createSigned(kind, body, tags, m_secret);
     if (event.id.isEmpty()) {
         setError(tr("Could not sign the note."));
         return false;
@@ -3177,6 +3373,7 @@ void Backend::finishPublish(bool ok, const QString &message) {
     if (ok) {
         inflatePublishedNote();
         cancelReply();
+        cancelComment();
         setFlash(Flash::Published);
     } else {
         error = message.isEmpty() ? tr("The relays did not accept the note.") : message;
@@ -3707,7 +3904,8 @@ void Backend::fetchRelayInfo(const QString &url) {
     });
 }
 
-bool Backend::publishEventWithTags(nostr::Event *event, QList<QStringList> tags, int kind) {
+bool Backend::publishEventWithTags(nostr::Event *event, QList<QStringList> tags, int kind,
+                                   const QString &content) {
     if (!canPublish()) {
         setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
                             : tr("Create or import an identity first."));
@@ -3717,7 +3915,7 @@ bool Backend::publishEventWithTags(nostr::Event *event, QList<QStringList> tags,
         setError(tr("No relays are connected. Check your connection and try again."));
         return false;
     }
-    const nostr::Event signedEvent = nostr::Event::createSigned(kind, QString(), tags, m_secret);
+    const nostr::Event signedEvent = nostr::Event::createSigned(kind, content, tags, m_secret);
     if (signedEvent.id.isEmpty()) {
         setError(tr("Could not sign the note."));
         return false;
@@ -3813,9 +4011,12 @@ bool Backend::repostNoteById(const QString &noteId) {
     }
     const auto it = m_events.constFind(id);
     const QJsonObject source = it != m_events.constEnd() ? it->toJson() : QJsonObject{};
-    const QString json = source.isEmpty()
-                             ? QStringLiteral("{\"content\":\"%1\"}").arg(nostr::jsonEscape(original))
-                             : QString::fromUtf8(QJsonDocument(source).toJson(QJsonDocument::Compact));
+    const bool protectedTarget = it != m_events.constEnd() && isProtectedEvent(*it);
+    const QString json = protectedTarget
+                             ? QString()
+                             : source.isEmpty()
+                                   ? QStringLiteral("{\"content\":\"%1\"}").arg(nostr::jsonEscape(original))
+                                   : QString::fromUtf8(QJsonDocument(source).toJson(QJsonDocument::Compact));
     const int originalKind = it != m_events.constEnd() ? it->kind : kNoteKind;
     const int kind = originalKind == kNoteKind ? kRepostKind : kGenericRepostKind;
     if (kind == kGenericRepostKind)
@@ -3869,7 +4070,11 @@ void Backend::search(const QString &query) {
         return;
     }
     m_searchQuery = trimmed;
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
     emit searchChanged();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
     if (m_started && !m_searchQuery.isEmpty()) {
         ++m_subSerial;
         QJsonObject filter;
@@ -4019,6 +4224,759 @@ bool Backend::publishRelayList() {
     m_relayListAt = event.createdAt;
     emit relayListChanged();
     return true;
+}
+
+// --- NIP-51 lists, NIP-56 reports, NIP-84 highlights, NIP-22 comments -------
+
+bool Backend::publishListEvent(int kind, const QList<QStringList> &publicTags,
+                               const QList<QStringList> &privateTags) {
+    QString content;
+    if (!privateTags.isEmpty()) {
+        if (m_secret.isEmpty())
+            return false;
+        const QString json = QString::fromUtf8(
+            QJsonDocument(tagsToJson(privateTags)).toJson(QJsonDocument::Compact));
+        if (!nostr::nip44Encrypt(json, m_secret, nostr::hexToBytes(m_pubkey), &content))
+            return false;
+    }
+    nostr::Event event;
+    return publishEventWithTags(&event, publicTags, kind, content);
+}
+
+void Backend::ingestList(const nostr::Event &event) {
+    if (event.pubkey != m_pubkey)
+        return;
+    QList<QStringList> privateTags;
+    if (!event.content.trimmed().isEmpty() && !m_secret.isEmpty()) {
+        QString plain;
+        const QByteArray selfKey = nostr::hexToBytes(m_pubkey);
+        if (nostr::nip44Decrypt(event.content, m_secret, selfKey, &plain)
+            || nostr::nip04Decrypt(event.content, m_secret, selfKey, &plain)) {
+            const QJsonDocument document = QJsonDocument::fromJson(plain.toUtf8());
+            if (document.isArray())
+                privateTags = tagsFromJson(document.array());
+        }
+    }
+    if (event.kind == kMuteListKind) {
+        if (event.createdAt < m_muteAt)
+            return;
+        m_muteAt = event.createdAt;
+        m_muteTags = event.tags;
+        m_mutePrivateTags = privateTags;
+        m_muted.clear();
+        for (const QList<QStringList> *lists : {&m_muteTags, &m_mutePrivateTags})
+            for (const QStringList &tag : *lists)
+                if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+                    m_muted.insert(tag.at(1).toLower());
+        emit mutedChanged();
+    } else if (event.kind == kBookmarkListKind) {
+        if (event.createdAt < m_bookmarkAt)
+            return;
+        m_bookmarkAt = event.createdAt;
+        m_bookmarkItems = event.tags;
+        m_bookmarkPrivateItems = privateTags;
+    }
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    rebuildFeed();
+    scheduleStateSave();
+    emit profileUpdated(QString());
+}
+
+bool Backend::isBookmarkedEvent(const nostr::Event &event) const {
+    const QString address = isAddressableKind(event.kind) ? addressOfEvent(event) : QString();
+    const auto matches = [&](const QList<QStringList> &items) {
+        for (const QStringList &tag : items) {
+            if (tag.size() < 2)
+                continue;
+            if (tag.first() == QLatin1String("e") && tag.at(1).toLower() == event.id)
+                return true;
+            if (!address.isEmpty() && tag.first() == QLatin1String("a") && tag.at(1) == address)
+                return true;
+        }
+        return false;
+    };
+    return matches(m_bookmarkItems) || matches(m_bookmarkPrivateItems);
+}
+
+bool Backend::isProtectedEvent(const nostr::Event &event) const {
+    return hasProtectedTag(event.tags);
+}
+
+QVariantMap Backend::highlightSourceFor(const nostr::Event &event) const {
+    QVariantMap source;
+    if (event.kind != kHighlightKind)
+        return source;
+    QString type;
+    QString value;
+    for (const QString &name : {QStringLiteral("e"), QStringLiteral("a"), QStringLiteral("i"),
+                                QStringLiteral("r")}) {
+        const QString candidate = exactTagValue(event.tags, name);
+        if (!candidate.isEmpty()) {
+            type = name;
+            value = candidate;
+            break;
+        }
+    }
+    const QString context = exactTagValue(event.tags, QStringLiteral("context"));
+    if (type.isEmpty() && context.isEmpty())
+        return source;
+    const QString pubkey = exactTagValue(event.tags, QStringLiteral("p")).toLower();
+    if (nostr::isValidPubkey(pubkey)) {
+        const QString name = profileName(pubkey);
+        source.insert(QStringLiteral("pubkey"), pubkey);
+        source.insert(QStringLiteral("author"), name.isEmpty() ? shortNpubFor(pubkey) : name);
+    }
+    source.insert(QStringLiteral("type"), type);
+    source.insert(QStringLiteral("value"), value);
+    source.insert(QStringLiteral("context"), context);
+    if (type == QLatin1String("e") && nostr::isValidEventId(value))
+        source.insert(QStringLiteral("uri"), QStringLiteral("nostr:") + nostr::encodeNote(nostr::hexToBytes(value)));
+    if ((type == QLatin1String("r") || type == QLatin1String("i")) && isHttpUrl(value))
+        source.insert(QStringLiteral("url"), value);
+    return source;
+}
+
+QVariantMap Backend::bridgedFromFor(const nostr::Event &event) const {
+    QVariantMap bridge;
+    for (const QStringList &tag : event.tags) {
+        if (tag.size() < 3 || tag.first() != QLatin1String("proxy"))
+            continue;
+        const QString id = tag.at(1).trimmed();
+        const QString protocol = tag.at(2).trimmed();
+        if (protocol.isEmpty())
+            continue;
+        bridge.insert(QStringLiteral("id"), id);
+        bridge.insert(QStringLiteral("protocol"), protocol);
+        if (isHttpUrl(id))
+            bridge.insert(QStringLiteral("url"), id);
+        break;
+    }
+    return bridge;
+}
+
+QVariantMap Backend::fileMetaFor(const nostr::Event &event) const {
+    QVariantMap file;
+    if (event.kind != kFileMetadataKind)
+        return file;
+    const QString url = firstTagValue(event.tags, QStringLiteral("url"));
+    if (!isHttpUrl(url))
+        return file;
+    file.insert(QStringLiteral("url"), url.trimmed());
+    file.insert(QStringLiteral("mime"), firstTagValue(event.tags, QStringLiteral("m")));
+    file.insert(QStringLiteral("hash"), firstTagValue(event.tags, QStringLiteral("x")));
+    file.insert(QStringLiteral("size"), firstTagValue(event.tags, QStringLiteral("size")));
+    file.insert(QStringLiteral("alt"), firstTagValue(event.tags, QStringLiteral("alt")));
+    file.insert(QStringLiteral("summary"), firstTagValue(event.tags, QStringLiteral("summary")));
+    const QString image = firstTagValue(event.tags, QStringLiteral("image"));
+    const QString thumb = firstTagValue(event.tags, QStringLiteral("thumb"));
+    if (isHttpUrl(image))
+        file.insert(QStringLiteral("image"), image.trimmed());
+    else if (isHttpUrl(thumb))
+        file.insert(QStringLiteral("image"), thumb.trimmed());
+    return file;
+}
+
+bool Backend::toggleBookmark() {
+    const QString id = selectedNote().value(QStringLiteral("id")).toString();
+    const auto it = m_events.constFind(id);
+    if (id.isEmpty() || it == m_events.constEnd())
+        return false;
+    if (it->kind == kEncryptedDmKind || it->kind == kGiftWrapKind)
+        return false;
+    const bool wasBookmarked = isBookmarkedEvent(*it);
+    const QString address = isAddressableKind(it->kind) ? addressOfEvent(*it) : QString();
+    const auto withoutTarget = [&](const QList<QStringList> &items) {
+        QList<QStringList> result;
+        for (const QStringList &tag : items) {
+            if (tag.size() >= 2
+                && ((tag.first() == QLatin1String("e") && tag.at(1).toLower() == id)
+                    || (!address.isEmpty() && tag.first() == QLatin1String("a")
+                        && tag.at(1) == address)))
+                continue;
+            result << tag;
+        }
+        return result;
+    };
+    QList<QStringList> publicTags = withoutTarget(m_bookmarkItems);
+    QList<QStringList> privateTags = withoutTarget(m_bookmarkPrivateItems);
+    if (!wasBookmarked) {
+        if (!address.isEmpty())
+            publicTags << QStringList{QStringLiteral("a"), address, firstRelayHint()};
+        else
+            publicTags << QStringList{QStringLiteral("e"), id, firstRelayHint()};
+    }
+    if (!publishListEvent(kBookmarkListKind, publicTags, privateTags))
+        return false;
+    m_bookmarkItems = publicTags;
+    m_bookmarkPrivateItems = privateTags;
+    m_bookmarkAt = QDateTime::currentSecsSinceEpoch();
+    rebuildFeed();
+    scheduleStateSave();
+    emit profileUpdated(QString());
+    return true;
+}
+
+void Backend::showBookmarks() {
+    if (m_bookmarkMode)
+        return;
+    m_bookmarkMode = true;
+    const bool hadHashtag = !m_hashtagFilter.isEmpty();
+    m_hashtagFilter.clear();
+    const bool hadTimeline = !m_timelinePubkey.isEmpty();
+    m_timelinePubkey.clear();
+    const bool hadSearch = !m_searchQuery.isEmpty();
+    m_searchQuery.clear();
+    emit bookmarkModeChanged();
+    if (hadHashtag)
+        emit hashtagChanged();
+    if (hadTimeline)
+        emit timelineChanged();
+    if (hadSearch)
+        emit searchChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribeBookmarks();
+}
+
+void Backend::clearBookmarks() {
+    if (!m_bookmarkMode)
+        return;
+    m_bookmarkMode = false;
+    emit bookmarkModeChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribePublic();
+}
+
+bool Backend::toggleMutePubkey(const QString &pubkey) {
+    const QString key = pubkey.trimmed().toLower();
+    if (!nostr::isValidPubkey(key))
+        return false;
+    if (key == m_pubkey) {
+        setError(tr("You can't mute yourself."));
+        return false;
+    }
+    const bool wasMuted = m_muted.contains(key);
+    const auto withoutTarget = [&](const QList<QStringList> &tags) {
+        QList<QStringList> result;
+        for (const QStringList &tag : tags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p") && tag.at(1).toLower() == key)
+                continue;
+            result << tag;
+        }
+        return result;
+    };
+    QList<QStringList> publicTags = withoutTarget(m_muteTags);
+    QList<QStringList> privateTags = withoutTarget(m_mutePrivateTags);
+    if (!wasMuted)
+        publicTags << QStringList{QStringLiteral("p"), key};
+    if (!publishListEvent(kMuteListKind, publicTags, privateTags))
+        return false;
+    m_muteTags = publicTags;
+    m_mutePrivateTags = privateTags;
+    m_muteAt = QDateTime::currentSecsSinceEpoch();
+    if (wasMuted)
+        m_muted.remove(key);
+    else
+        m_muted.insert(key);
+    emit mutedChanged();
+    emit profileUpdated(key);
+    rebuildFeed();
+    scheduleStateSave();
+    return true;
+}
+
+bool Backend::toggleMute() {
+    return toggleMutePubkey(selectedNote().value(QStringLiteral("pubkey")).toString());
+}
+
+bool Backend::isMuted(const QString &pubkey) const {
+    return m_muted.contains(pubkey.trimmed().toLower());
+}
+
+QVariantList Backend::mutedAuthors() const {
+    QVariantList list;
+    QStringList keys = m_muted.values();
+    keys.sort();
+    for (const QString &key : std::as_const(keys))
+        list.append(profileMap(key));
+    return list;
+}
+
+bool Backend::reportSelected(const QString &reason, const QString &comment) {
+    return reportNoteById(selectedNote().value(QStringLiteral("id")).toString(), reason, comment);
+}
+
+bool Backend::reportNoteById(const QString &noteId, const QString &reason, const QString &comment) {
+    const auto target = m_events.constFind(noteId);
+    if (noteId.isEmpty() || target == m_events.constEnd())
+        return false;
+    if (target->kind == kEncryptedDmKind || target->kind == kGiftWrapKind)
+        return false;
+    const QString reportType = reason.trimmed().isEmpty()
+                                   ? QStringLiteral("other")
+                                   : reason.trimmed().toLower();
+    QList<QStringList> tags;
+    tags << QStringList{QStringLiteral("e"), noteId, reportType};
+    tags << QStringList{QStringLiteral("p"), target->pubkey};
+    return publishEventWithTags(nullptr, tags, kReportKind, comment.trimmed());
+}
+
+bool Backend::highlightNote() {
+    const QString id = selectedNote().value(QStringLiteral("id")).toString();
+    const auto target = m_events.constFind(id);
+    if (id.isEmpty() || target == m_events.constEnd())
+        return false;
+    if (target->kind == kEncryptedDmKind || target->kind == kGiftWrapKind)
+        return false;
+    const QString body = target->content.trimmed();
+    if (body.isEmpty()) {
+        setError(tr("Nothing to highlight."));
+        return false;
+    }
+    const QString relay = firstRelayHint();
+    QList<QStringList> tags;
+    tags << QStringList{QStringLiteral("e"), id, relay};
+    if (isAddressableKind(target->kind))
+        tags << QStringList{QStringLiteral("a"), addressOfEvent(*target), relay};
+    tags << QStringList{QStringLiteral("p"), target->pubkey, relay};
+    return publishEventWithTags(nullptr, tags, kHighlightKind, body);
+}
+
+QVariantMap Backend::commentTarget() const {
+    if (m_commentTargetId.isEmpty())
+        return {};
+    QVariantMap map;
+    map.insert(QStringLiteral("id"), m_commentTargetId);
+    map.insert(QStringLiteral("pubkey"), m_commentTargetPubkey);
+    const QString name = profileName(m_commentTargetPubkey);
+    map.insert(QStringLiteral("author"),
+               name.isEmpty() ? shortNpubFor(m_commentTargetPubkey) : name);
+    const auto it = m_events.constFind(m_commentTargetId);
+    if (it != m_events.constEnd())
+        map.insert(QStringLiteral("preview"), previewText(it->content, 180));
+    return map;
+}
+
+bool Backend::startComment() {
+    if (!canPublish()) {
+        setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
+                            : tr("Create or import an identity first."));
+        return false;
+    }
+    const QVariantMap note = selectedNote();
+    const QString id = note.value(QStringLiteral("id")).toString();
+    if (id.isEmpty() || note.value(QStringLiteral("encrypted")).toBool()
+        || note.value(QStringLiteral("locked")).toBool())
+        return false;
+    const auto it = m_events.constFind(id);
+    if (it == m_events.constEnd())
+        return false;
+    const nostr::Event &target = *it;
+    const QString relay = firstRelayHint();
+    QList<QStringList> tags;
+    const auto appendRoot = [&](const nostr::Event &root) {
+        if (isAddressableKind(root.kind)) {
+            tags << QStringList{QStringLiteral("A"), addressOfEvent(root), relay};
+        } else {
+            tags << QStringList{QStringLiteral("E"), root.id, relay, root.pubkey};
+        }
+        tags << QStringList{QStringLiteral("K"), QString::number(root.kind)};
+        tags << QStringList{QStringLiteral("P"), root.pubkey, relay};
+    };
+    const auto appendParent = [&](const nostr::Event &parent) {
+        if (isAddressableKind(parent.kind)) {
+            tags << QStringList{QStringLiteral("a"), addressOfEvent(parent), relay};
+            tags << QStringList{QStringLiteral("e"), parent.id, relay, parent.pubkey};
+        } else {
+            tags << QStringList{QStringLiteral("e"), parent.id, relay, parent.pubkey};
+        }
+        tags << QStringList{QStringLiteral("k"), QString::number(parent.kind)};
+        tags << QStringList{QStringLiteral("p"), parent.pubkey, relay};
+    };
+    if (target.kind == kCommentKind) {
+        for (const QStringList &tag : target.tags) {
+            if (tag.size() < 2)
+                continue;
+            const QString name = tag.first();
+            if (name == QLatin1String("A") || name == QLatin1String("E") || name == QLatin1String("I")
+                || name == QLatin1String("K") || name == QLatin1String("P"))
+                tags << tag;
+        }
+        if (tags.isEmpty())
+            appendRoot(target);
+        appendParent(target);
+    } else {
+        appendRoot(target);
+        appendParent(target);
+    }
+    m_commentTargetId = id;
+    m_commentTargetPubkey = target.pubkey;
+    m_commentTags = tags;
+    emit commentTargetChanged();
+    return true;
+}
+
+void Backend::cancelComment() {
+    if (m_commentTargetId.isEmpty() && m_commentTargetPubkey.isEmpty() && m_commentTags.isEmpty())
+        return;
+    m_commentTargetId.clear();
+    m_commentTargetPubkey.clear();
+    m_commentTags.clear();
+    emit commentTargetChanged();
+}
+
+// --- NIP-58 badges, NIP-38 statuses -----------------------------------------
+
+void Backend::ingestBadgeDefinition(const nostr::Event &event) {
+    if (!shouldReplaceAddressable(event))
+        return;
+    removeAddressableVersions(event);
+    BadgeDefinition definition;
+    definition.createdAt = event.createdAt;
+    definition.issuer = event.pubkey;
+    definition.identifier = exactTagValue(event.tags, QStringLiteral("d"));
+    definition.name = firstTagValue(event.tags, QStringLiteral("name"));
+    definition.image = firstTagValue(event.tags, QStringLiteral("image"));
+    definition.thumb = firstTagValue(event.tags, QStringLiteral("thumb"));
+    definition.description = firstTagValue(event.tags, QStringLiteral("description"));
+    m_badges.insert(addressOfEvent(event), definition);
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    scheduleStateSave();
+    emit profileUpdated(QString());
+}
+
+void Backend::ingestBadgeAward(const nostr::Event &event) {
+    BadgeAward award;
+    award.createdAt = event.createdAt;
+    award.definition = exactTagValue(event.tags, QStringLiteral("a"));
+    for (const QStringList &tag : event.tags) {
+        if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+            award.pubkeys << tag.at(1).toLower();
+    }
+    m_badgeAwards.insert(event.id, award);
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    scheduleStateSave();
+    emit profileUpdated(QString());
+}
+
+void Backend::ingestProfileBadges(const nostr::Event &event) {
+    const auto existing = m_profileBadgesAt.constFind(event.pubkey);
+    if (existing != m_profileBadgesAt.constEnd() && existing.value() > event.createdAt)
+        return;
+    QList<QPair<QString, QString>> pairs;
+    QString pendingDefinition;
+    for (const QStringList &tag : event.tags) {
+        if (tag.size() < 2)
+            continue;
+        if (tag.first() == QLatin1String("a")) {
+            const QString coordinate = tag.at(1).trimmed();
+            if (coordinate.startsWith(QLatin1String("30009:")))
+                pendingDefinition = coordinate;
+            else
+                pendingDefinition.clear();
+        } else if (tag.first() == QLatin1String("e")) {
+            if (pendingDefinition.isEmpty())
+                continue;
+            const QString awardId = tag.at(1).trimmed().toLower();
+            if (!awardId.isEmpty())
+                pairs.append({pendingDefinition, awardId});
+            pendingDefinition.clear();
+        }
+    }
+    m_profileBadgesAt.insert(event.pubkey, event.createdAt);
+    m_profileBadges.insert(event.pubkey, pairs);
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    scheduleStateSave();
+    scheduleBadgeRequest();
+    if (event.pubkey == m_pubkey)
+        emit identityChanged();
+    emit profileUpdated(event.pubkey);
+}
+
+void Backend::scheduleBadgeRequest() {
+    if (!m_badgeTimer.isActive())
+        m_badgeTimer.start();
+}
+
+void Backend::requestBadgeAssets() {
+    if (!m_started)
+        return;
+    QJsonArray authors;
+    QJsonArray ids;
+    QSet<QString> authorSet;
+    QSet<QString> idSet;
+    for (auto it = m_profileBadges.constBegin(); it != m_profileBadges.constEnd(); ++it) {
+        for (const QPair<QString, QString> &pair : it.value()) {
+            const QStringList parts = pair.first.split(QLatin1Char(':'));
+            if (parts.size() >= 2 && nostr::isValidPubkey(parts.at(1))
+                && !authorSet.contains(parts.at(1))) {
+                authorSet.insert(parts.at(1));
+                authors.append(parts.at(1));
+            }
+            if (!pair.second.isEmpty() && !idSet.contains(pair.second)) {
+                idSet.insert(pair.second);
+                ids.append(pair.second);
+            }
+        }
+    }
+    if (authors.isEmpty() && ids.isEmpty())
+        return;
+    const QJsonObject signatureObject{{QStringLiteral("authors"), authors}, {QStringLiteral("ids"), ids}};
+    const QString signature = QString::fromUtf8(
+        QJsonDocument(signatureObject).toJson(QJsonDocument::Compact));
+    if (signature == m_lastBadgeSignature)
+        return;
+    m_lastBadgeSignature = signature;
+    if (!authors.isEmpty())
+        replaceSubscription(m_badgeDefSubId, QStringLiteral("badgedef-%1").arg(++m_subSerial),
+                            QJsonObject{{QStringLiteral("authors"), authors},
+                                        {QStringLiteral("kinds"), QJsonArray{kBadgeDefinitionKind}},
+                                        {QStringLiteral("limit"), 200}});
+    if (!ids.isEmpty())
+        replaceSubscription(m_badgeAwardSubId, QStringLiteral("badgeaward-%1").arg(++m_subSerial),
+                            QJsonObject{{QStringLiteral("ids"), ids},
+                                        {QStringLiteral("kinds"), QJsonArray{kBadgeAwardKind}},
+                                        {QStringLiteral("limit"), 200}});
+}
+
+void Backend::requestProfileDetails(const QString &pubkey) {
+    const QString key = pubkey.trimmed().toLower();
+    if (!nostr::isValidPubkey(key))
+        return;
+    m_profilePubkey = key;
+    if (!m_started)
+        return;
+    replaceSubscription(m_badgeSubId, QStringLiteral("badges-%1").arg(++m_subSerial),
+                        QJsonObject{{QStringLiteral("authors"), QJsonArray{key}},
+                                    {QStringLiteral("kinds"),
+                                     QJsonArray{kProfileBadgesKind, kBadgeSetKind}},
+                                    {QStringLiteral("limit"), 20}});
+    scheduleBadgeRequest();
+    scheduleStatusRequest();
+}
+
+void Backend::ingestStatus(const nostr::Event &event) {
+    if (eventExpired(event.tags, QDateTime::currentSecsSinceEpoch()))
+        return;
+    const auto existing = m_statuses.constFind(event.pubkey);
+    if (existing != m_statuses.constEnd() && existing->createdAt > event.createdAt)
+        return;
+    AuthorStatus status;
+    status.content = event.content.trimmed();
+    status.type = exactTagValue(event.tags, QStringLiteral("d"));
+    status.url = exactTagValue(event.tags, QStringLiteral("r"));
+    status.createdAt = event.createdAt;
+    if (status.content.isEmpty())
+        m_statuses.remove(event.pubkey);
+    else
+        m_statuses.insert(event.pubkey, status);
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    scheduleStateSave();
+    if (event.pubkey == m_pubkey)
+        emit identityChanged();
+    emit profileUpdated(event.pubkey);
+    rebuildFeed();
+}
+
+void Backend::scheduleStatusRequest() {
+    if (m_started && !m_statusTimer.isActive())
+        m_statusTimer.start();
+}
+
+void Backend::requestStatuses() {
+    if (!m_started)
+        return;
+    QJsonArray authors;
+    QSet<QString> seen;
+    const auto add = [&](const QString &pubkey) {
+        const QString key = pubkey.trimmed().toLower();
+        if (!nostr::isValidPubkey(key) || seen.contains(key))
+            return;
+        seen.insert(key);
+        authors.append(key);
+    };
+    add(m_pubkey);
+    add(m_timelinePubkey);
+    add(m_profilePubkey);
+    for (const QVariant &value : std::as_const(m_notes))
+        add(value.toMap().value(QStringLiteral("pubkey")).toString());
+    if (authors.isEmpty())
+        return;
+    const QString signature = QString::fromUtf8(QJsonDocument(authors).toJson(QJsonDocument::Compact));
+    if (signature == m_lastStatusSignature)
+        return;
+    m_lastStatusSignature = signature;
+    replaceSubscription(m_statusSubId, QStringLiteral("statuses-%1").arg(++m_subSerial),
+                        QJsonObject{{QStringLiteral("authors"), authors},
+                                    {QStringLiteral("kinds"), QJsonArray{kStatusKind}},
+                                    {QStringLiteral("limit"), static_cast<int>(authors.size() * 2)}});
+}
+
+bool Backend::setStatus(const QString &text) {
+    if (!canPublish()) {
+        setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
+                            : tr("Create or import an identity first."));
+        return false;
+    }
+    const QString body = text.trimmed();
+    QList<QStringList> tags{QStringList{QStringLiteral("d"), QStringLiteral("general")}};
+    nostr::Event event;
+    if (!publishEventWithTags(&event, tags, kStatusKind, body))
+        return false;
+    if (body.isEmpty())
+        m_statuses.remove(m_pubkey);
+    else
+        m_statuses.insert(m_pubkey, AuthorStatus{body, QStringLiteral("general"), {},
+                                                 QDateTime::currentSecsSinceEpoch()});
+    emit identityChanged();
+    emit profileUpdated(m_pubkey);
+    rebuildFeed();
+    return true;
+}
+
+void Backend::clearIdentityLists() {
+    const auto drop = [this](QString &slot) {
+        if (slot.isEmpty())
+            return;
+        if (m_started)
+            m_pool.unsubscribe(slot);
+        slot.clear();
+    };
+    const bool hadBookmarks = m_bookmarkMode;
+    m_bookmarkMode = false;
+    m_muted.clear();
+    m_muteTags.clear();
+    m_mutePrivateTags.clear();
+    m_muteAt = 0;
+    m_bookmarkItems.clear();
+    m_bookmarkPrivateItems.clear();
+    m_bookmarkAt = 0;
+    m_badges.clear();
+    m_badgeAwards.clear();
+    m_profileBadges.clear();
+    m_profileBadgesAt.clear();
+    m_statuses.clear();
+    drop(m_badgeSubId);
+    drop(m_badgeDefSubId);
+    drop(m_badgeAwardSubId);
+    drop(m_statusSubId);
+    m_lastBadgeSignature.clear();
+    m_lastStatusSignature.clear();
+    m_profilePubkey.clear();
+    cancelComment();
+    if (hadBookmarks)
+        emit bookmarkModeChanged();
+    emit mutedChanged();
+}
+
+void Backend::reindexLoadedEvents() {
+    QList<nostr::Event> events = m_events.values();
+    std::sort(events.begin(), events.end(), [](const nostr::Event &a, const nostr::Event &b) {
+        return a.createdAt < b.createdAt;
+    });
+    for (const nostr::Event &event : events) {
+        if ((event.kind == kMuteListKind || event.kind == kBookmarkListKind)
+            && event.pubkey == m_pubkey) {
+            QList<QStringList> privateTags;
+            if (!event.content.trimmed().isEmpty() && !m_secret.isEmpty()) {
+                QString plain;
+                const QByteArray selfKey = nostr::hexToBytes(m_pubkey);
+                if (nostr::nip44Decrypt(event.content, m_secret, selfKey, &plain)
+                    || nostr::nip04Decrypt(event.content, m_secret, selfKey, &plain)) {
+                    const QJsonDocument document = QJsonDocument::fromJson(plain.toUtf8());
+                    if (document.isArray())
+                        privateTags = tagsFromJson(document.array());
+                }
+            }
+            if (event.kind == kMuteListKind && event.createdAt >= m_muteAt) {
+                m_muteAt = event.createdAt;
+                m_muteTags = event.tags;
+                m_mutePrivateTags = privateTags;
+            } else if (event.kind == kBookmarkListKind && event.createdAt >= m_bookmarkAt) {
+                m_bookmarkAt = event.createdAt;
+                m_bookmarkItems = event.tags;
+                m_bookmarkPrivateItems = privateTags;
+            }
+        } else if (event.kind == kBadgeDefinitionKind) {
+            BadgeDefinition definition;
+            definition.createdAt = event.createdAt;
+            definition.issuer = event.pubkey;
+            definition.identifier = exactTagValue(event.tags, QStringLiteral("d"));
+            definition.name = firstTagValue(event.tags, QStringLiteral("name"));
+            definition.image = firstTagValue(event.tags, QStringLiteral("image"));
+            definition.thumb = firstTagValue(event.tags, QStringLiteral("thumb"));
+            definition.description = firstTagValue(event.tags, QStringLiteral("description"));
+            m_badges.insert(addressOfEvent(event), definition);
+        } else if (event.kind == kBadgeAwardKind) {
+            BadgeAward award;
+            award.createdAt = event.createdAt;
+            award.definition = exactTagValue(event.tags, QStringLiteral("a"));
+            for (const QStringList &tag : event.tags)
+                if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+                    award.pubkeys << tag.at(1).toLower();
+            m_badgeAwards.insert(event.id, award);
+        } else if (event.kind == kProfileBadgesKind
+                   || (event.kind == kBadgeSetKind
+                       && exactTagValue(event.tags, QStringLiteral("d"))
+                              == QLatin1String("profile_badges"))) {
+            QList<QPair<QString, QString>> pairs;
+            QString pendingDefinition;
+            for (const QStringList &tag : event.tags) {
+                if (tag.size() < 2)
+                    continue;
+                if (tag.first() == QLatin1String("a")) {
+                    const QString coordinate = tag.at(1).trimmed();
+                    if (coordinate.startsWith(QLatin1String("30009:")))
+                        pendingDefinition = coordinate;
+                    else
+                        pendingDefinition.clear();
+                } else if (tag.first() == QLatin1String("e")) {
+                    if (pendingDefinition.isEmpty())
+                        continue;
+                    const QString awardId = tag.at(1).trimmed().toLower();
+                    if (!awardId.isEmpty())
+                        pairs.append({pendingDefinition, awardId});
+                    pendingDefinition.clear();
+                }
+            }
+            const auto existing = m_profileBadgesAt.constFind(event.pubkey);
+            if (existing == m_profileBadgesAt.constEnd() || existing.value() <= event.createdAt) {
+                m_profileBadgesAt.insert(event.pubkey, event.createdAt);
+                m_profileBadges.insert(event.pubkey, pairs);
+            }
+        } else if (event.kind == kStatusKind) {
+            if (eventExpired(event.tags, QDateTime::currentSecsSinceEpoch()))
+                continue;
+            const auto existing = m_statuses.constFind(event.pubkey);
+            if (existing != m_statuses.constEnd() && existing->createdAt > event.createdAt)
+                continue;
+            const QString content = event.content.trimmed();
+            if (content.isEmpty())
+                m_statuses.remove(event.pubkey);
+            else
+                m_statuses.insert(event.pubkey,
+                                  AuthorStatus{content,
+                                               exactTagValue(event.tags, QStringLiteral("d")),
+                                               exactTagValue(event.tags, QStringLiteral("r")),
+                                               event.createdAt});
+        }
+    }
+    m_muted.clear();
+    for (const QList<QStringList> *lists : {&m_muteTags, &m_mutePrivateTags})
+        for (const QStringList &tag : *lists)
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+                m_muted.insert(tag.at(1).toLower());
 }
 
 QVariantList Backend::relays() const { return m_pool.relayStates(); }

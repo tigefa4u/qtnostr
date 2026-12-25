@@ -51,6 +51,9 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList relayInfo READ relayInfo NOTIFY relayInfoChanged)
     Q_PROPERTY(bool identityVerified READ identityVerified NOTIFY identityChanged)
     Q_PROPERTY(bool relayListPublished READ relayListPublished NOTIFY relayListChanged)
+    Q_PROPERTY(bool bookmarkMode READ bookmarkMode NOTIFY bookmarkModeChanged)
+    Q_PROPERTY(QVariantMap commentTarget READ commentTarget NOTIFY commentTargetChanged)
+    Q_PROPERTY(QVariantList mutedAuthors READ mutedAuthors NOTIFY mutedChanged)
 
 public:
     explicit Backend(const QString &configDirectory = {}, const QString &stateDirectory = {},
@@ -90,6 +93,9 @@ public:
     QVariantList relayInfo() const;
     bool identityVerified() const;
     bool relayListPublished() const { return !m_relayList.isEmpty(); }
+    bool bookmarkMode() const { return m_bookmarkMode; }
+    QVariantMap commentTarget() const;
+    QVariantList mutedAuthors() const;
 
     Q_INVOKABLE bool generateIdentity();
     Q_INVOKABLE bool importIdentity(const QString &text);
@@ -98,7 +104,7 @@ public:
     Q_INVOKABLE void leavePublic();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE bool publishNote(const QString &content, const QString &subject = {},
-                                 bool sensitive = false);
+                                 bool sensitive = false, bool protectedEvent = false);
     Q_INVOKABLE bool sendMessage(const QString &pubkey, const QString &text,
                                  const QString &subject = {}, const QString &replyToId = {});
     Q_INVOKABLE void toggleFollow();
@@ -136,6 +142,20 @@ public:
     Q_INVOKABLE bool verifyNip05(const QString &pubkey);
     Q_INVOKABLE bool publishRelayList();
     Q_INVOKABLE void requestRelayInfo();
+    Q_INVOKABLE bool toggleBookmark();
+    Q_INVOKABLE void showBookmarks();
+    Q_INVOKABLE void clearBookmarks();
+    Q_INVOKABLE bool toggleMute();
+    Q_INVOKABLE bool toggleMutePubkey(const QString &pubkey);
+    Q_INVOKABLE bool isMuted(const QString &pubkey) const;
+    Q_INVOKABLE bool reportSelected(const QString &reason, const QString &comment = {});
+    Q_INVOKABLE bool reportNoteById(const QString &noteId, const QString &reason,
+                                    const QString &comment = {});
+    Q_INVOKABLE bool highlightNote();
+    Q_INVOKABLE bool startComment();
+    Q_INVOKABLE void cancelComment();
+    Q_INVOKABLE void requestProfileDetails(const QString &pubkey);
+    Q_INVOKABLE bool setStatus(const QString &text);
 
     // Feed events straight in, for tests and the headless commands.
     void ingestEvent(const QJsonObject &object);
@@ -158,6 +178,10 @@ signals:
     void searchChanged();
     void relayInfoChanged();
     void relayListChanged();
+    void bookmarkModeChanged();
+    void commentTargetChanged();
+    void mutedChanged();
+    void profileUpdated(const QString &pubkey);
     void publishFinished(bool ok, const QString &error);
     void followFinished(bool ok, const QString &error);
 
@@ -192,6 +216,26 @@ private:
         qint64 createdAt = 0;
         QString pubkey;
         QString content;
+    };
+    struct BadgeDefinition {
+        qint64 createdAt = 0;
+        QString issuer;
+        QString identifier;
+        QString name;
+        QString image;
+        QString thumb;
+        QString description;
+    };
+    struct BadgeAward {
+        qint64 createdAt = 0;
+        QString definition;
+        QStringList pubkeys;
+    };
+    struct AuthorStatus {
+        QString content;
+        QString type;
+        QString url;
+        qint64 createdAt = 0;
     };
     struct RelayInfo {
         QString url;
@@ -263,6 +307,25 @@ private:
     void ingestLongForm(const nostr::Event &event);
     void ingestRelayList(const nostr::Event &event);
     void ingestDmInbox(const nostr::Event &event);
+    void ingestList(const nostr::Event &event);
+    void ingestBadgeDefinition(const nostr::Event &event);
+    void ingestBadgeAward(const nostr::Event &event);
+    void ingestProfileBadges(const nostr::Event &event);
+    void ingestStatus(const nostr::Event &event);
+    void reindexLoadedEvents();
+    bool isBookmarkedEvent(const nostr::Event &event) const;
+    bool isProtectedEvent(const nostr::Event &event) const;
+    QVariantMap highlightSourceFor(const nostr::Event &event) const;
+    QVariantMap bridgedFromFor(const nostr::Event &event) const;
+    QVariantMap fileMetaFor(const nostr::Event &event) const;
+    bool publishListEvent(int kind, const QList<QStringList> &publicTags,
+                          const QList<QStringList> &privateTags = {});
+    void scheduleBadgeRequest();
+    void requestBadgeAssets();
+    void scheduleStatusRequest();
+    void requestStatuses();
+    void clearIdentityLists();
+    void subscribeBookmarks();
     void indexEventMeta(const nostr::Event &event);
     bool isDeleted(const QString &id) const;
     bool isExpired(const nostr::Event &event) const;
@@ -271,7 +334,8 @@ private:
     void scheduleVerification();
     void runVerification();
     void fetchRelayInfo(const QString &url);
-    bool publishEventWithTags(nostr::Event *event, QList<QStringList> tags, int kind);
+    bool publishEventWithTags(nostr::Event *event, QList<QStringList> tags, int kind,
+                              const QString &content = {});
     void registerPendingEvent(const nostr::Event &event);
     void finishExtraEvent(bool ok, const QString &message);
     QString repostTargetId(const nostr::Event &event) const;
@@ -355,6 +419,31 @@ private:
     QString m_emojiSubId;
     QString m_lastEmojiSignature;
 
+    // NIP-51 lists, NIP-58 badges, NIP-38 statuses, NIP-22 comments.
+    QSet<QString> m_muted;
+    QList<QStringList> m_muteTags;
+    QList<QStringList> m_mutePrivateTags;
+    qint64 m_muteAt = 0;
+    QList<QStringList> m_bookmarkItems;
+    QList<QStringList> m_bookmarkPrivateItems;
+    qint64 m_bookmarkAt = 0;
+    bool m_bookmarkMode = false;
+    QHash<QString, BadgeDefinition> m_badges;
+    QHash<QString, BadgeAward> m_badgeAwards;
+    QHash<QString, QList<QPair<QString, QString>>> m_profileBadges;
+    QHash<QString, qint64> m_profileBadgesAt;
+    QHash<QString, AuthorStatus> m_statuses;
+    QString m_badgeSubId;
+    QString m_badgeDefSubId;
+    QString m_badgeAwardSubId;
+    QString m_lastBadgeSignature;
+    QString m_statusSubId;
+    QString m_lastStatusSignature;
+    QString m_profilePubkey;
+    QString m_commentTargetId;
+    QString m_commentTargetPubkey;
+    QList<QStringList> m_commentTags;
+
     QList<QStringList> m_contactTags;
     QString m_contactContent;
     qint64 m_contactCreatedAt = 0;
@@ -420,6 +509,8 @@ private:
     QTimer m_publishTimer;
     QTimer m_contactTimer;
     QTimer m_verifyTimer;
+    QTimer m_badgeTimer;
+    QTimer m_statusTimer;
     QNetworkAccessManager m_network;
 };
 

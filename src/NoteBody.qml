@@ -22,8 +22,13 @@ ColumnLayout {
     readonly property var mediaItems: note && note.media !== undefined ? note.media : []
     readonly property var referenceItems: note && note.references !== undefined ? note.references : []
     readonly property var linkPreviewItems: note && note.linkPreviews !== undefined ? note.linkPreviews : []
+    readonly property var highlightSource: note && note.highlightSource !== undefined ? note.highlightSource : ({})
+    readonly property var bridgedFrom: note && note.bridgedFrom !== undefined ? note.bridgedFrom : ({})
+    readonly property var fileInfo: note && note.file !== undefined ? note.file : ({})
+    readonly property string highlightAuthor: highlightSource.author ? highlightSource.author : qsTr("a note")
     readonly property string htmlText: note && note.richContent !== undefined ? note.richContent : ""
-    property string subjectText: note && note.subject !== undefined ? note.subject : ""
+    property string subjectText: note && note.subject !== undefined && note.subject !== ""
+                                ? note.subject : (note && note.title !== undefined ? note.title : "")
     property string warningText: note && note.contentWarning !== undefined ? note.contentWarning : ""
     property bool warningRevealed: false
 
@@ -99,6 +104,75 @@ ColumnLayout {
         HoverHandler {
             cursorShape: bodyText.hoveredLink !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
         }
+    }
+
+    Rectangle {
+        objectName: "highlightSourceCard"
+        Layout.fillWidth: true
+        visible: (root.highlightSource.type || "") !== "" || (root.highlightSource.context || "") !== ""
+        implicitHeight: highlightColumn.implicitHeight + 20
+        color: root.panelColor
+        border.color: root.lineColor
+        border.width: 1
+
+        ColumnLayout {
+            id: highlightColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 10
+            spacing: 4
+
+            PlainLabel {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                text: qsTr("Highlighted from %1").arg(root.highlightAuthor)
+                color: root.accentColor
+                font.bold: true
+                font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+            }
+            PlainLabel {
+                Layout.fillWidth: true
+                visible: (root.highlightSource.context || "") !== ""
+                wrapMode: Text.WordWrap
+                maximumLineCount: 4
+                elide: Text.ElideRight
+                text: root.highlightSource.context || ""
+                color: root.textColor
+                font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+                lineHeight: 1.2
+            }
+            PlainLabel {
+                Layout.fillWidth: true
+                visible: (root.highlightSource.url || root.highlightSource.uri || "") !== ""
+                elide: Text.ElideMiddle
+                text: root.highlightSource.url || root.highlightSource.uri || ""
+                color: root.mutedColor
+                font.pixelSize: Math.max(9, Math.round(10 * root.scaleFactor))
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            enabled: (root.highlightSource.uri || root.highlightSource.url || "") !== ""
+            onClicked: {
+                if ((root.highlightSource.uri || "") !== "")
+                    backend.openNostrUri(root.highlightSource.uri)
+                else
+                    backend.openUrl(root.highlightSource.url || "")
+            }
+        }
+    }
+
+    PlainLabel {
+        objectName: "bridgedFrom"
+        Layout.fillWidth: true
+        visible: (root.bridgedFrom.protocol || "") !== ""
+        wrapMode: Text.WordWrap
+        text: visible ? qsTr("Bridged from %1").arg(root.bridgedFrom.protocol) : ""
+        color: root.mutedColor
+        font.pixelSize: Math.max(10, Math.round(11 * root.scaleFactor))
     }
 
     Repeater {
@@ -254,6 +328,67 @@ ColumnLayout {
                 cursorShape: Qt.PointingHandCursor
                 onClicked: backend.openUrl(linkPreviewCard.preview.url || "")
             }
+        }
+    }
+
+    Rectangle {
+        objectName: "fileCard"
+        Layout.fillWidth: true
+        visible: (root.fileInfo.url || "") !== ""
+        implicitHeight: fileColumn.implicitHeight + 20
+        color: root.panelColor
+        border.color: root.lineColor
+        border.width: 1
+
+        ColumnLayout {
+            id: fileColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 10
+            spacing: 4
+
+            Image {
+                Layout.fillWidth: true
+                visible: (root.fileInfo.image || "") !== ""
+                Layout.preferredHeight: visible ? Math.round(180 * root.scaleFactor) : 0
+                source: visible ? root.fileInfo.image : ""
+                asynchronous: true
+                cache: true
+                fillMode: Image.PreserveAspectFit
+                sourceSize.height: Math.max(360, Math.round(360 * root.scaleFactor))
+            }
+            PlainLabel {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                text: root.fileInfo.summary || root.fileInfo.alt || qsTr("File")
+                color: root.accentColor
+                font.bold: true
+                font.pixelSize: Math.max(12, Math.round(13 * root.scaleFactor))
+            }
+            PlainLabel {
+                Layout.fillWidth: true
+                elide: Text.ElideMiddle
+                text: root.fileInfo.url || ""
+                color: root.textColor
+                font.pixelSize: Math.max(10, Math.round(11 * root.scaleFactor))
+            }
+            PlainLabel {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                visible: (root.fileInfo.mime || "") !== "" || (root.fileInfo.size || "") !== ""
+                         || (root.fileInfo.hash || "") !== ""
+                text: [root.fileInfo.mime || "", root.fileInfo.size || "",
+                       root.fileInfo.hash || ""].filter(function(part) { return part !== "" }).join(" · ")
+                color: root.mutedColor
+                font.pixelSize: Math.max(9, Math.round(10 * root.scaleFactor))
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: backend.openUrl(root.fileInfo.url || "")
         }
     }
 
