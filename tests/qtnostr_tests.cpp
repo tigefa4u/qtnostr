@@ -547,6 +547,13 @@ private slots:
         QVERIFY(secret.valid);
         QCOMPARE(secret.hrp, QString("nsec"));
         QCOMPARE(secret.data, seckey);
+
+        // A real NIP-21 note reference from a user's note must decode as an event.
+        const Entity reference = parseInput(QStringLiteral(
+            "nevent1qvzqqqqqqypzpp3nquac2e76j7k3r8ldm9ckz4929qerfjah62x4zvw65pmarnm6qywhwumn8ghj7um9v9exx6pwvfexz6twwd6x7und9emk7unvvsqzql7epmzhqg3ty5pjy89vy6yd8ah62lau6xnxy8msd5cvldtfkg6ysllaft"));
+        QVERIFY(reference.valid);
+        QCOMPARE(reference.hrp, QString("nevent"));
+        QCOMPARE(reference.eventId.size(), 32);
     }
 
     void encryptionRoundTripsAndRejectsTampering() {
@@ -668,6 +675,112 @@ private slots:
         backend.clearError();
         backend.openUrl(QStringLiteral("javascript:alert(2)"));
         QVERIFY(!backend.error().isEmpty());
+    }
+
+    void nostrReferencesRenderAndResolve() {
+        using namespace nostr;
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const Event bobNote = Event::createSigned(1, QStringLiteral("A referenced note about relays."),
+                                                   {}, bob, 2000);
+        const QString nevent = QStringLiteral("nostr:")
+                               + encodeNevent(hexToBytes(bobNote.id), {QStringLiteral("wss://relay.example.com")},
+                                              hexToBytes(pubkeyOf(bob)));
+        const Event aliceNote = Event::createSigned(
+            1, QStringLiteral("Read this %1 then reply.").arg(nevent), {}, alice, 2100);
+
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        backend.ingestEvent(profileEvent(bob, "Bob", 1100));
+        backend.ingestEvent(aliceNote.toJson());
+        QCOMPARE(backend.noteCount(), 1);
+        QVariantMap note = backend.selectedNote();
+        QString rich = note.value(QStringLiteral("richContent")).toString();
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"") + nevent + QStringLiteral("\">")));
+        QVERIFY(!rich.contains(QStringLiteral(">nostr:")));
+        QVERIFY(!note.value(QStringLiteral("preview")).toString().contains(QStringLiteral("nostr:nevent1")));
+        QVERIFY(note.value(QStringLiteral("references")).toList().isEmpty());
+
+        // Once the referenced note is available it gets a preview card, and the
+        // reference becomes a readable author link instead of a raw URI.
+        backend.ingestEvent(bobNote.toJson());
+        QCOMPARE(backend.noteCount(), 2);
+        backend.selectIndex(0);
+        note = backend.selectedNote();
+        QCOMPARE(note.value(QStringLiteral("id")).toString(), aliceNote.id);
+        const QVariantList references = note.value(QStringLiteral("references")).toList();
+        QCOMPARE(references.size(), 1);
+        const QVariantMap reference = references.first().toMap();
+        QCOMPARE(reference.value(QStringLiteral("id")).toString(), bobNote.id);
+        QCOMPARE(reference.value(QStringLiteral("author")).toString(), QStringLiteral("Bob"));
+        QCOMPARE(reference.value(QStringLiteral("content")).toString(),
+                 QStringLiteral("A referenced note about relays."));
+        QCOMPARE(reference.value(QStringLiteral("uri")).toString(), nevent);
+        rich = note.value(QStringLiteral("richContent")).toString();
+        QVERIFY(rich.contains(QStringLiteral("href=\"") + nevent + QStringLiteral("\">")));
+        QVERIFY(rich.contains(QStringLiteral("\u2197 Bob</a>")));
+
+        // Clicking a reference already in the feed selects the referenced note;
+        // malformed references report an error instead of opening anything.
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("id")).toString(), aliceNote.id);
+        backend.openNostrUri(nevent);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("id")).toString(), bobNote.id);
+        backend.clearError();
+        backend.openNostrUri(QStringLiteral("nostr:nevent1notvalid"));
+        QVERIFY(!backend.error().isEmpty());
+    }
+
+    void referencesFetchFromRelays() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const Event bobNote = Event::createSigned(1, QStringLiteral("Fetched reference body."), {}, bob, 2000);
+        const QString nevent = QStringLiteral("nostr:")
+                               + encodeNevent(hexToBytes(bobNote.id), {}, hexToBytes(pubkeyOf(bob)));
+        const Event aliceNote = Event::createSigned(
+            1, QStringLiteral("See %1").arg(nevent), {}, alice, 2100);
+        relay.sendText(QString::fromUtf8(
+            QJsonDocument(QJsonArray{"EVENT", "sub", profileEvent(alice, "Alice", 1000)})
+                .toJson(QJsonDocument::Compact)));
+        relay.sendText(QString::fromUtf8(
+            QJsonDocument(QJsonArray{"EVENT", "sub", profileEvent(bob, "Bob", 1100)})
+                .toJson(QJsonDocument::Compact)));
+        relay.sendText(QString::fromUtf8(
+            QJsonDocument(QJsonArray{"EVENT", "sub", aliceNote.toJson()}).toJson(QJsonDocument::Compact)));
+        QTRY_COMPARE(backend.noteCount(), 1);
+
+        // The missing referenced note is requested by ID from the relay pool.
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("ref-")));
+        bool requestedId = false;
+        for (const QJsonArray &array : relay.received) {
+            if (array.size() >= 3 && array.at(0).toString() == QLatin1String("REQ")
+                && array.at(1).toString().startsWith(QStringLiteral("ref-"))) {
+                const QJsonObject filter = array.at(2).toObject();
+                requestedId = filter.value(QStringLiteral("ids")).toArray().contains(bobNote.id);
+            }
+        }
+        QVERIFY(requestedId);
+
+        relay.sendText(QString::fromUtf8(
+            QJsonDocument(QJsonArray{"EVENT", "sub", bobNote.toJson()}).toJson(QJsonDocument::Compact)));
+        QTRY_COMPARE(backend.noteCount(), 2);
+        backend.selectIndex(0);
+        const QVariantMap note = backend.selectedNote();
+        QCOMPARE(note.value(QStringLiteral("id")).toString(), aliceNote.id);
+        const QVariantList references = note.value(QStringLiteral("references")).toList();
+        QCOMPARE(references.size(), 1);
+        QCOMPARE(references.first().toMap().value(QStringLiteral("author")).toString(), QStringLiteral("Bob"));
+        QCOMPARE(references.first().toMap().value(QStringLiteral("content")).toString(),
+                 QStringLiteral("Fetched reference body."));
     }
 
     void privateNotesDecryptForTheirIdentityOnly() {
@@ -1487,6 +1600,56 @@ private slots:
         QMetaObject::invokeMethod(playVideo, "clicked");
         QTRY_VERIFY(videoLoader->property("active").toBool());
 
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowRendersNostrReferenceCard() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        backend.ingestEvent(profileEvent(bob, "Bob", 1100));
+        const Event bobNote = Event::createSigned(1, QStringLiteral("Cards render fetched notes."), {}, bob, 2000);
+        const QString nevent = QStringLiteral("nostr:")
+                               + encodeNevent(hexToBytes(bobNote.id), {}, hexToBytes(pubkeyOf(bob)));
+        const Event aliceNote = Event::createSigned(
+            1, QStringLiteral("Look at %1").arg(nevent), {}, alice, 2100);
+        backend.ingestEvent(bobNote.toJson());
+        backend.ingestEvent(aliceNote.toJson());
+        backend.selectIndex(0);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *bodyText = item(window->contentItem(), "noteBodyText");
+        auto *card = item(window->contentItem(), "referenceCard");
+        QVERIFY(bodyText);
+        QVERIFY(card);
+        QTRY_VERIFY(bodyText->property("text").toString().contains(
+            QStringLiteral("<a href=\"") + nevent + QStringLiteral("\">")));
+        const QString rich = bodyText->property("text").toString();
+        QVERIFY(rich.contains(QStringLiteral("\u2197 Bob</a>")));
+        QVERIFY(!rich.contains(QStringLiteral(">nostr:")));
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

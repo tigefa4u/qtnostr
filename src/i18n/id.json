@@ -116,6 +116,8 @@
   "This is a read-only identity. Import an nsec key to publish.": "Ini identitas hanya baca. Impor kunci nsec untuk menerbitkan.",
   "Unfollowed": "Berhenti mengikuti",
   "Video": "Video",
+  "Referenced note": "Catatan rujukan",
+  "That Nostr reference isn't valid.": "Rujukan Nostr itu tidak valid.",
   "Wait": "Tunggu",
   "Welcome to Qtnostr": "Selamat datang di Qtnostr",
   "What's on your mind?": "Apa yang sedang Anda pikirkan?",

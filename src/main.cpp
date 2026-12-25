@@ -94,6 +94,16 @@ void seedDemo(Backend &backend) {
                            "https://example.com/clip.mp4"),
             30);
 
+    // A NIP-21 reference to another demo note, so the reference card shows
+    // without a relay connection.
+    const Event referenced = Event::createSigned(
+        1, QStringLiteral("Relays are cheap to run and easy to replace. Follow people, not servers."),
+        {}, tomas, now - 36000);
+    backend.ingestEvent(referenced.toJson());
+    const QString nevent = QStringLiteral("nostr:")
+                           + encodeNevent(hexToBytes(referenced.id), {}, hexToBytes(pubkeyOf(tomas)));
+    addNote(nora, QStringLiteral("A note worth reading again: %1").arg(nevent), 60);
+
     QString dmCipher;
     if (nip04Encrypt(QStringLiteral("Are we still on for the walk at 5?"), nora,
                      nostr::hexToBytes(pubkeyOf(me)), &dmCipher)) {

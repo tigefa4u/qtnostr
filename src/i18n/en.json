@@ -120,6 +120,8 @@
   "This is a read-only identity. Import an nsec key to publish.": "This is a read-only identity. Import an nsec key to publish.",
   "Unfollowed": "Unfollowed",
   "Video": "Video",
+  "Referenced note": "Referenced note",
+  "That Nostr reference isn't valid.": "That Nostr reference isn't valid.",
   "Wait": "Wait",
   "Welcome to Qtnostr": "Welcome to Qtnostr",
   "What's on your mind?": "What's on your mind?",

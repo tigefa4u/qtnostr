@@ -83,6 +83,7 @@ public:
     Q_INVOKABLE void removeRelay(const QString &url);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void openUrl(const QString &url);
+    Q_INVOKABLE void openNostrUri(const QString &uri);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE bool isFollowing(const QString &pubkey) const;
@@ -147,6 +148,11 @@ private:
     void replaceSubscription(QString &slot, const QString &id, const QJsonObject &filter);
     void scheduleMetadataRequest();
     void requestUnknownProfiles();
+    void scheduleReferenceRequest();
+    void requestReferencedEvents();
+    bool isReferencedEvent(const QString &id) const;
+    QVariantList noteReferences(const QString &content) const;
+    QString richContentFor(const QString &content) const;
 
     void inflatePublishedNote();
     void cancelPendingOperations();
@@ -206,8 +212,10 @@ private:
     QString m_privateSubId;
     QString m_sentDmSubId;
     QString m_metaSubId;
+    QString m_refSubId;
     int m_subSerial = 0;
     QString m_lastMetaSignature;
+    QString m_lastRefSignature;
 
     Flash m_flash = Flash::None;
     QString m_flashArgument;
@@ -233,6 +241,7 @@ private:
     QTimer m_stateSaveTimer;
     QTimer m_loadingTimer;
     QTimer m_metaTimer;
+    QTimer m_refTimer;
     QTimer m_flashTimer;
     QTimer m_publishTimer;
     QTimer m_contactTimer;

@@ -20,6 +20,7 @@ ColumnLayout {
     property color lineColor: palette.mid
 
     readonly property var mediaItems: note && note.media !== undefined ? note.media : []
+    readonly property var referenceItems: note && note.references !== undefined ? note.references : []
     readonly property string htmlText: note && note.richContent !== undefined ? note.richContent : ""
 
     spacing: Math.round(12 * scaleFactor)
@@ -35,10 +36,67 @@ ColumnLayout {
         font.pixelSize: root.bodyPixelSize
         lineHeight: root.bodyLineHeight
         linkColor: root.accentColor
-        onLinkActivated: function(link) { backend.openUrl(link) }
+        onLinkActivated: function(link) {
+            if (link.toLowerCase().startsWith("nostr:"))
+                backend.openNostrUri(link)
+            else
+                backend.openUrl(link)
+        }
 
         HoverHandler {
             cursorShape: bodyText.hoveredLink !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
+        }
+    }
+
+    Repeater {
+        model: root.referenceItems
+        delegate: Rectangle {
+            id: referenceCard
+            objectName: "referenceCard"
+
+            property var reference: modelData
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: referenceColumn.implicitHeight + 20
+            color: root.panelColor
+            border.color: root.lineColor
+            border.width: 1
+
+            ColumnLayout {
+                id: referenceColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                anchors.topMargin: 10
+                spacing: 4
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: referenceCard.reference.author || qsTr("Referenced note")
+                    color: root.accentColor
+                    font.bold: true
+                    font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+                }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 4
+                    elide: Text.ElideRight
+                    text: referenceCard.reference.content || ""
+                    color: root.textColor
+                    font.pixelSize: Math.max(12, Math.round(14 * root.scaleFactor))
+                    lineHeight: 1.2
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: backend.openNostrUri(referenceCard.reference.uri || "")
+            }
         }
     }
 

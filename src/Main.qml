@@ -445,7 +445,7 @@ ApplicationWindow {
 
                                         PlainLabel {
                                             Layout.fillWidth: true
-                                            text: modelData.content
+                                            text: modelData.preview || modelData.content
                                             wrapMode: Text.WordWrap
                                             maximumLineCount: 2
                                             elide: Text.ElideRight
