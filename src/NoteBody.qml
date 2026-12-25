@@ -23,13 +23,63 @@ ColumnLayout {
     readonly property var referenceItems: note && note.references !== undefined ? note.references : []
     readonly property var linkPreviewItems: note && note.linkPreviews !== undefined ? note.linkPreviews : []
     readonly property string htmlText: note && note.richContent !== undefined ? note.richContent : ""
+    property string subjectText: note && note.subject !== undefined ? note.subject : ""
+    property string warningText: note && note.contentWarning !== undefined ? note.contentWarning : ""
+    property bool warningRevealed: false
+
+    onNoteChanged: warningRevealed = false
 
     spacing: Math.round(12 * scaleFactor)
+
+    PlainLabel {
+        objectName: "noteSubject"
+        Layout.fillWidth: true
+        visible: root.subjectText !== ""
+        wrapMode: Text.WordWrap
+        text: root.subjectText
+        color: root.accentColor
+        font.bold: true
+        font.pixelSize: Math.max(12, Math.round(14 * scaleFactor))
+    }
+
+    Rectangle {
+        objectName: "contentWarning"
+        Layout.fillWidth: true
+        visible: root.warningText !== "" && !root.warningRevealed
+        implicitHeight: warningColumn.implicitHeight + 20
+        color: root.panelColor
+        border.color: root.lineColor
+        border.width: 1
+
+        ColumnLayout {
+            id: warningColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: 10
+            spacing: 8
+
+            PlainLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: qsTr("Content warning: %1").arg(root.warningText)
+                color: root.mutedColor
+                font.pixelSize: Math.max(11, Math.round(12 * scaleFactor))
+            }
+            PanelButton {
+                objectName: "revealWarningButton"
+                text: qsTr("Show content")
+                focusPolicy: Qt.NoFocus
+                onClicked: root.warningRevealed = true
+            }
+        }
+    }
 
     Text {
         id: bodyText
         objectName: "noteBodyText"
         Layout.fillWidth: true
+        visible: root.warningText === "" || root.warningRevealed
         text: root.htmlText
         textFormat: Text.StyledText
         wrapMode: Text.Wrap

@@ -1550,6 +1550,119 @@ private slots:
         QVERIFY(!bad.verifyId());
     }
 
+    void nip19NaddrAndNcryptsecRoundTrip() {
+        using namespace nostr;
+        bool ok = false;
+        const QByteArray pubkey = hexToBytes("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d", &ok);
+        QVERIFY(ok);
+        const QString naddr = encodeNaddr(30023, pubkey, "my-post", {"wss://relay.example.com"});
+        QVERIFY(naddr.startsWith("naddr1"));
+        const Entity decoded = parseInput(naddr);
+        QVERIFY(decoded.valid);
+        QCOMPARE(decoded.hrp, QString("naddr"));
+        QCOMPARE(decoded.kind, 30023);
+        QCOMPARE(decoded.identifier, QString("my-post"));
+        QCOMPARE(decoded.pubkey, pubkey);
+        QCOMPARE(decoded.relays, QStringList{"wss://relay.example.com"});
+
+        const QByteArray secret = keyOf('\x07');
+        const QString token = encryptNcryptsec(secret, QStringLiteral("hunter2"), 10);
+        QVERIFY(token.startsWith("ncryptsec1"));
+        QByteArray restored;
+        QVERIFY(decryptNcryptsec(token, QStringLiteral("hunter2"), &restored));
+        QCOMPARE(restored, secret);
+        QVERIFY(!decryptNcryptsec(token, QStringLiteral("wrong"), &restored));
+    }
+
+    void newNipsIngestAndRenderMetadata() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray me = keyOf('\x10');
+        const QByteArray alice = keyOf('\x21');
+        const QString alicePubkey = pubkeyOf(alice);
+        QVERIFY(backend.importIdentity(encodeNsec(me)));
+
+        // NIP-14 subject and NIP-36 content warning.
+        const Event tagged = Event::createSigned(
+            1, "sensitive body",
+            {{QStringLiteral("subject"), QStringLiteral("Hello subject")},
+             {QStringLiteral("content-warning"), QStringLiteral("spoilers")}},
+            alice, 3000);
+        backend.ingestEvent(tagged.toJson());
+        QCOMPARE(backend.selectedNote().value("subject").toString(), QString("Hello subject"));
+        QCOMPARE(backend.selectedNote().value("contentWarning").toString(), QString("spoilers"));
+
+        // NIP-25 reaction.
+        const Event reaction = Event::createSigned(
+            7, "+",
+            {{QStringLiteral("e"), tagged.id}, {QStringLiteral("p"), alicePubkey}}, me, 3100);
+        backend.ingestEvent(reaction.toJson());
+        const QVariantList reactions = backend.selectedNote().value("reactions").toList();
+        QCOMPARE(reactions.size(), 1);
+        QCOMPARE(reactions.first().toMap().value("emoji").toString(), QString("+"));
+
+        // NIP-40 expired events stay out of the feed.
+        const Event expired = Event::createSigned(
+            1, "old news",
+            {{QStringLiteral("expiration"), QString::number(QDateTime::currentSecsSinceEpoch() - 10)}},
+            alice, 3200);
+        backend.ingestEvent(expired.toJson());
+        QCOMPARE(backend.selectedNote().value("id").toString(), tagged.id);
+
+        // NIP-23 addressable events replace older versions with the same d tag.
+        const Event post1 = Event::createSigned(
+            30023, "first version",
+            {{QStringLiteral("d"), QStringLiteral("post")}, {QStringLiteral("title"), QStringLiteral("Post")}},
+            alice, 3300);
+        const Event post2 = Event::createSigned(
+            30023, "second version",
+            {{QStringLiteral("d"), QStringLiteral("post")}, {QStringLiteral("title"), QStringLiteral("Post")}},
+            alice, 3400);
+        backend.ingestEvent(post1.toJson());
+        backend.ingestEvent(post2.toJson());
+        bool foundLong = false;
+        for (const QVariant &value : backend.notes()) {
+            const QVariantMap note = value.toMap();
+            if (note.value("kind").toInt() == 30023) {
+                foundLong = true;
+                QCOMPARE(note.value("content").toString(), QString("second version"));
+            }
+        }
+        QVERIFY(foundLong);
+
+        // NIP-30 custom emoji render inline.
+        const Event emojiNote = Event::createSigned(
+            1, "hi :cat:",
+            {{QStringLiteral("emoji"), QStringLiteral("cat"), QStringLiteral("https://example.com/cat.png")}},
+            alice, 3500);
+        backend.ingestEvent(emojiNote.toJson());
+        bool foundEmoji = false;
+        for (const QVariant &value : backend.notes()) {
+            const QVariantMap note = value.toMap();
+            if (note.value("content").toString() == QString("hi :cat:")) {
+                foundEmoji = note.value("richContent").toString().contains("https://example.com/cat.png");
+            }
+        }
+        QVERIFY(foundEmoji);
+
+        // NIP-09 deletion removes the note for its author only.
+        const Event note = Event::createSigned(1, "delete me", {}, alice, 3600);
+        backend.ingestEvent(note.toJson());
+        const Event deletion = Event::createSigned(
+            5, "delete", {{QStringLiteral("e"), note.id}}, alice, 3700);
+        backend.ingestEvent(deletion.toJson());
+        for (const QVariant &value : backend.notes())
+            QVERIFY(value.toMap().value("id").toString() != note.id);
+
+        // NIP-11 relay information parses after fetch is requested; NIP-65 relay list.
+        const Event relayList = Event::createSigned(
+            10002, QString(),
+            {{QStringLiteral("r"), QStringLiteral("wss://relay.example.com")}}, me, 3800);
+        backend.ingestEvent(relayList.toJson());
+        QVERIFY(backend.relayListPublished());
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());

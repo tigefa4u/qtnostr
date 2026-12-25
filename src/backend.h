@@ -47,6 +47,10 @@ class Backend : public QObject {
     Q_PROPERTY(QString timelinePubkey READ timelinePubkey NOTIFY timelineChanged)
     Q_PROPERTY(QString timelineAuthor READ timelineAuthor NOTIFY timelineChanged)
     Q_PROPERTY(QVariantMap replyTarget READ replyTarget NOTIFY replyTargetChanged)
+    Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchChanged)
+    Q_PROPERTY(QVariantList relayInfo READ relayInfo NOTIFY relayInfoChanged)
+    Q_PROPERTY(bool identityVerified READ identityVerified NOTIFY identityChanged)
+    Q_PROPERTY(bool relayListPublished READ relayListPublished NOTIFY relayListChanged)
 
 public:
     explicit Backend(const QString &configDirectory = {}, const QString &stateDirectory = {},
@@ -82,6 +86,10 @@ public:
     QString timelinePubkey() const { return m_timelinePubkey; }
     QString timelineAuthor() const;
     QVariantMap replyTarget() const;
+    QString searchQuery() const { return m_searchQuery; }
+    QVariantList relayInfo() const;
+    bool identityVerified() const;
+    bool relayListPublished() const { return !m_relayList.isEmpty(); }
 
     Q_INVOKABLE bool generateIdentity();
     Q_INVOKABLE bool importIdentity(const QString &text);
@@ -89,7 +97,10 @@ public:
     Q_INVOKABLE void browsePublic();
     Q_INVOKABLE void leavePublic();
     Q_INVOKABLE void refresh();
-    Q_INVOKABLE bool publishNote(const QString &content);
+    Q_INVOKABLE bool publishNote(const QString &content, const QString &subject = {},
+                                 bool sensitive = false);
+    Q_INVOKABLE bool sendMessage(const QString &pubkey, const QString &text,
+                                 const QString &subject = {}, const QString &replyToId = {});
     Q_INVOKABLE void toggleFollow();
     Q_INVOKABLE void selectIndex(int index);
     Q_INVOKABLE void selectRelative(int delta);
@@ -111,6 +122,20 @@ public:
     Q_INVOKABLE QString npubFor(const QString &pubkey) const;
     Q_INVOKABLE QString noteFor(const QString &id) const;
     Q_INVOKABLE QVariantMap profileFor(const QString &pubkey) const;
+    Q_INVOKABLE bool react(const QString &emoji = QStringLiteral("+"));
+    Q_INVOKABLE bool deleteNote();
+    Q_INVOKABLE bool repostNote();
+    Q_INVOKABLE bool reactTo(const QString &noteId, const QString &emoji = QStringLiteral("+"));
+    Q_INVOKABLE bool deleteNoteById(const QString &noteId);
+    Q_INVOKABLE bool repostNoteById(const QString &noteId);
+    Q_INVOKABLE QVariantMap customEmoji() const;
+    Q_INVOKABLE void search(const QString &query);
+    Q_INVOKABLE void clearSearch();
+    Q_INVOKABLE QString exportNcryptsec(const QString &password) const;
+    Q_INVOKABLE bool importNcryptsec(const QString &token, const QString &password);
+    Q_INVOKABLE bool verifyNip05(const QString &pubkey);
+    Q_INVOKABLE bool publishRelayList();
+    Q_INVOKABLE void requestRelayInfo();
 
     // Feed events straight in, for tests and the headless commands.
     void ingestEvent(const QJsonObject &object);
@@ -130,6 +155,9 @@ signals:
     void hashtagChanged();
     void timelineChanged();
     void replyTargetChanged();
+    void searchChanged();
+    void relayInfoChanged();
+    void relayListChanged();
     void publishFinished(bool ok, const QString &error);
     void followFinished(bool ok, const QString &error);
 
@@ -150,6 +178,8 @@ private:
         QString displayName;
         QString about;
         QString picture;
+        QString banner;
+        bool bot = false;
         QString nip05;
         QString website;
     };
@@ -157,6 +187,27 @@ private:
         qint64 createdAt = 0;
         QString content;
         QList<QStringList> tags;
+    };
+    struct Reaction {
+        qint64 createdAt = 0;
+        QString pubkey;
+        QString content;
+    };
+    struct RelayInfo {
+        QString url;
+        QString name;
+        QString description;
+        QString contact;
+        QString software;
+        QString version;
+        QString icon;
+        QString pubkey;
+        QVariantList supportedNips;
+        bool authRequired = false;
+        bool paymentRequired = false;
+        bool restrictedWrites = false;
+        bool loaded = false;
+        QString error;
     };
     struct LinkPreview {
         QString url;
@@ -186,7 +237,12 @@ private:
     void requestReferencedEvents();
     bool isReferencedEvent(const QString &id) const;
     QVariantList noteReferences(const QString &content) const;
+    QString richContentFor(const nostr::Event &event) const;
     QString richContentFor(const QString &content) const;
+    QString longFormHtmlFor(const QString &markdown) const;
+    QHash<QString, QString> emojiMapFor(const nostr::Event &event) const;
+    void scheduleEmojiRequest();
+    void requestEmojiSets();
     void scheduleLinkPreviewRequest();
     void requestLinkPreviews();
     void fetchLinkPreview(const QString &url);
@@ -201,12 +257,44 @@ private:
     void ingestContactList(const nostr::Event &event);
     void ingestNote(const nostr::Event &event);
     void ingestPrivateEvent(const nostr::Event &event);
+    void ingestReaction(const nostr::Event &event);
+    void ingestDeletion(const nostr::Event &event);
+    void ingestRepost(const nostr::Event &event);
+    void ingestLongForm(const nostr::Event &event);
+    void ingestRelayList(const nostr::Event &event);
+    void ingestDmInbox(const nostr::Event &event);
+    void indexEventMeta(const nostr::Event &event);
+    bool isDeleted(const QString &id) const;
+    bool isExpired(const nostr::Event &event) const;
+    void applyDeletion(const QString &targetId, const QString &author);
+    QVariantList reactionSummary(const QString &noteId) const;
+    void scheduleVerification();
+    void runVerification();
+    void fetchRelayInfo(const QString &url);
+    bool publishEventWithTags(nostr::Event *event, QList<QStringList> tags, int kind);
+    void registerPendingEvent(const nostr::Event &event);
+    void finishExtraEvent(bool ok, const QString &message);
+    QString repostTargetId(const nostr::Event &event) const;
+    QString quotedNoteId(const QString &content) const;
     PrivateNote decryptPrivateNote(const nostr::Event &event) const;
     void applyContactState(const QList<QStringList> &tags, const QString &content, qint64 createdAt);
     void rebuildFeed();
     bool includeInFeed(const nostr::Event &event) const;
     QVariantMap noteToMap(const nostr::Event &event) const;
     void pruneEvents();
+
+    // NIP-01 addressable events: one version per kind, pubkey, and d tag.
+    bool shouldReplaceAddressable(const nostr::Event &event) const;
+    void removeAddressableVersions(const nostr::Event &event);
+    void deleteAddressable(const QStringList &tag, const QString &author, qint64 deletedAt);
+    QString addressOfEvent(const nostr::Event &event) const;
+
+    // Compose helpers: NIP-27 mentions and quotes, NIP-30 emoji, NIP-14/36.
+    void addComposeTags(const QString &content, QList<QStringList> *tags) const;
+    QString firstRelayHint() const;
+    void sendRelayAuth(const QString &url, const QString &challenge);
+    bool publishDmInbox();
+
     void setLoading(bool loading);
     void setError(const QString &message);
     void clearErrorInternal();
@@ -235,9 +323,37 @@ private:
     QHash<QString, Profile> m_profiles;
     QHash<QString, ContactState> m_contacts;
     QHash<QString, LinkPreview> m_linkPreviews;
+    QHash<QString, QList<Reaction>> m_reactions;
+    QHash<QString, qint64> m_repostedAt;
+    QSet<QString> m_deleted;
+    QHash<QString, QString> m_deletedBy;
+    QSet<QString> m_ownDeletions;
+    QHash<QString, RelayInfo> m_relayInfo;
+    QHash<QString, QNetworkReply *> m_relayInfoReplies;
+    QStringList m_relayList;
+    QList<QStringList> m_relayListTags;
+    qint64 m_relayListAt = 0;
+    QSet<QString> m_pendingReactions;
+    QString m_pendingExtraId;
+    nostr::Event m_pendingExtra;
+    int m_pendingExtraRejects = 0;
+    QString m_pendingExtraError;
+    QHash<QString, QString> m_customEmoji;
+    QHash<QString, QString> m_verifiedNip05;
+    QSet<QString> m_rejectedNip05;
+    QSet<QString> m_verifyingNip05;
+    QHash<QString, QNetworkReply *> m_verifyReplies;
+    QString m_searchQuery;
+    QString m_feedSubIdBeforeSearch;
     QHash<QString, QNetworkReply *> m_linkReplies;
     QSet<QString> m_linkAttempted;
     mutable QHash<QString, QString> m_shortNpubCache;
+    QHash<QString, QStringList> m_dmInbox;
+    QSet<QString> m_deletedAddresses;
+    QHash<QString, QString> m_lastAuthChallenge;
+    QString m_dmSubId;
+    QString m_emojiSubId;
+    QString m_lastEmojiSignature;
 
     QList<QStringList> m_contactTags;
     QString m_contactContent;
@@ -254,6 +370,7 @@ private:
     QString m_replyToPubkey;
     QString m_replyToPreview;
     QList<QStringList> m_replyTags;
+    int m_replyKind = 1;
     bool m_started = false;
     bool m_stateDirty = false;
     bool m_batchingEvents = false;
@@ -297,10 +414,12 @@ private:
     QTimer m_loadingTimer;
     QTimer m_metaTimer;
     QTimer m_refTimer;
+    QTimer m_emojiTimer;
     QTimer m_linkTimer;
     QTimer m_flashTimer;
     QTimer m_publishTimer;
     QTimer m_contactTimer;
+    QTimer m_verifyTimer;
     QNetworkAccessManager m_network;
 };
 

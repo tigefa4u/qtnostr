@@ -164,8 +164,7 @@ void RelayPool::connectNow(Connection *connection) {
         connection->open = true;
         connection->attempts = 0;
         emit statesChanged();
-        for (auto it = m_subscriptions.begin(); it != m_subscriptions.end(); ++it)
-            sendArray(connection, QJsonArray{QStringLiteral("REQ"), it.key(), it.value()});
+        sendSubscriptions(connection);
     });
     connect(socket, &WebSocketClient::textReceived, this,
             [this, connection, socket](const QString &text) {
@@ -180,6 +179,13 @@ void RelayPool::connectNow(Connection *connection) {
             });
     emit statesChanged();
     socket->open();
+}
+
+void RelayPool::sendSubscriptions(Connection *connection) {
+    if (!connection || !connection->open)
+        return;
+    for (auto it = m_subscriptions.begin(); it != m_subscriptions.end(); ++it)
+        sendArray(connection, QJsonArray{QStringLiteral("REQ"), it.key(), it.value()});
 }
 
 void RelayPool::handleClosed(Connection *connection, const QString &) {
@@ -239,6 +245,27 @@ void RelayPool::publish(const QJsonObject &event) {
     broadcastArray(array);
 }
 
+void RelayPool::publishTo(const QStringList &urls, const QJsonObject &event) {
+    const QJsonArray array{QStringLiteral("EVENT"), event};
+    for (Connection *connection : m_connections) {
+        if (urls.contains(connection->url))
+            sendArray(connection, array);
+    }
+}
+
+void RelayPool::sendAuth(const QString &url, const QJsonObject &event) {
+    Connection *connection = connectionFor(url);
+    if (!connection || !connection->open || !connection->socket)
+        return;
+    connection->pendingAuth.insert(event.value(QStringLiteral("id")).toString());
+    sendArray(connection, QJsonArray{QStringLiteral("AUTH"), event});
+}
+
+bool RelayPool::isAuthenticated(const QString &url) const {
+    const Connection *connection = connectionFor(url);
+    return connection && connection->authenticated;
+}
+
 QVariantList RelayPool::relayStates() const {
     QVariantList states;
     for (const Connection *connection : m_connections) {
@@ -295,10 +322,32 @@ void RelayPool::handleMessage(Connection *connection, const QString &text) {
     } else if (type == QLatin1String("OK") && array.size() >= 3 && array.at(1).isString()) {
         const bool accepted = array.at(2).toBool();
         const QString message = array.size() >= 4 ? array.at(3).toString() : QString();
-        emit okReceived(array.at(1).toString(), accepted, message);
+        const QString eventId = array.at(1).toString();
+        if (connection->pendingAuth.contains(eventId)) {
+            connection->pendingAuth.remove(eventId);
+            connection->authenticated = accepted;
+            if (accepted)
+                sendSubscriptions(connection);
+        } else if (!accepted && message.startsWith(QLatin1String("auth-required:"))
+                   && !connection->challenge.isEmpty()) {
+            // NIP-42: the write was rejected for lack of authentication; replay
+            // the challenge so the caller can answer it and retry.
+            emit authRequested(connection->url, connection->challenge);
+        }
+        emit okReceived(eventId, accepted, message);
     } else if (type == QLatin1String("NOTICE") && array.size() >= 2) {
         emit noticeReceived(connection->url, array.at(1).toString());
     } else if (type == QLatin1String("CLOSED") && array.size() >= 3) {
-        emit noticeReceived(connection->url, array.at(2).toString());
+        const QString message = array.at(2).toString();
+        if (message.startsWith(QLatin1String("auth-required:")) && !connection->challenge.isEmpty()) {
+            // The subscription needs authentication; re-offer the challenge.
+            connection->authenticated = false;
+            emit authRequested(connection->url, connection->challenge);
+        }
+        emit noticeReceived(connection->url, message);
+    } else if (type == QLatin1String("AUTH") && array.size() >= 2 && array.at(1).isString()) {
+        // NIP-42: store the challenge and let the caller sign the reply.
+        connection->challenge = array.at(1).toString();
+        emit authRequested(connection->url, connection->challenge);
     }
 }

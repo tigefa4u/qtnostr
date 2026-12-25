@@ -967,6 +967,11 @@ Entity decodeBech32(const QString &text) {
             return entity;
         entity.eventId = bytes;
         entity.valid = true;
+    } else if (hrp == "ncryptsec") {
+        // NIP-49: the payload is opaque here, the decryptor validates it.
+        if (bytes.size() != 91)
+            return entity;
+        entity.valid = true;
     } else if (hrp == "nprofile" || hrp == "nevent" || hrp == "naddr") {
         int offset = 0;
         bool sawPrimary = false;
@@ -1001,14 +1006,17 @@ Entity decodeBech32(const QString &text) {
                 }
             } else if (hrp == "naddr") {
                 if (type == 0) {
-                    entity.kind = entity.kind; // identifier lives in data for naddr; not used here
+                    entity.identifier = QString::fromUtf8(value);
                     sawPrimary = true;
                 } else if (type == 1) {
                     entity.relays << QString::fromUtf8(value);
                 } else if (type == 2 && len == 32) {
                     entity.pubkey = value;
                 } else if (type == 3 && len == 4) {
-                    // kind
+                    entity.kind = (static_cast<int>(static_cast<unsigned char>(value[0])) << 24)
+                                  | (static_cast<int>(static_cast<unsigned char>(value[1])) << 16)
+                                  | (static_cast<int>(static_cast<unsigned char>(value[2])) << 8)
+                                  | static_cast<int>(static_cast<unsigned char>(value[3]));
                 }
             }
         }
@@ -1017,9 +1025,196 @@ Entity decodeBech32(const QString &text) {
         else if (hrp == "nevent")
             entity.valid = sawPrimary;
         else
-            entity.valid = true;
+            entity.valid = sawPrimary; // naddr needs its identifier TLV too
     }
     return entity;
+}
+
+namespace {
+
+// HChaCha20 as used by XChaCha20: the 16-byte subkey for the core variant.
+QByteArray hchacha20(const QByteArray &key, const QByteArray &nonce16) {
+    if (key.size() != 32 || nonce16.size() != 16)
+        return {};
+    QVector<quint32> state(16, 0);
+    state[0] = 0x61707865;
+    state[1] = 0x3320646e;
+    state[2] = 0x79622d32;
+    state[3] = 0x6b206574;
+    for (int i = 0; i < 8; ++i) {
+        state[4 + i] = static_cast<quint32>(static_cast<unsigned char>(key[4 * i]))
+                       | (static_cast<quint32>(static_cast<unsigned char>(key[4 * i + 1])) << 8)
+                       | (static_cast<quint32>(static_cast<unsigned char>(key[4 * i + 2])) << 16)
+                       | (static_cast<quint32>(static_cast<unsigned char>(key[4 * i + 3])) << 24);
+    }
+    for (int i = 0; i < 4; ++i) {
+        state[12 + i] = static_cast<quint32>(static_cast<unsigned char>(nonce16[4 * i]))
+                        | (static_cast<quint32>(static_cast<unsigned char>(nonce16[4 * i + 1])) << 8)
+                        | (static_cast<quint32>(static_cast<unsigned char>(nonce16[4 * i + 2])) << 16)
+                        | (static_cast<quint32>(static_cast<unsigned char>(nonce16[4 * i + 3])) << 24);
+    }
+    const auto rotl = [](quint32 v, int c) { return static_cast<quint32>((v << c) | (v >> (32 - c))); };
+    const auto quarter = [&rotl](quint32 &a, quint32 &b, quint32 &c, quint32 &d) {
+        a += b;
+        d ^= a;
+        d = rotl(d, 16);
+        c += d;
+        b ^= c;
+        b = rotl(b, 12);
+        a += b;
+        d ^= a;
+        d = rotl(d, 8);
+        c += d;
+        b ^= c;
+        b = rotl(b, 7);
+    };
+    for (int round = 0; round < 10; ++round) {
+        quarter(state[0], state[4], state[8], state[12]);
+        quarter(state[1], state[5], state[9], state[13]);
+        quarter(state[2], state[6], state[10], state[14]);
+        quarter(state[3], state[7], state[11], state[15]);
+        quarter(state[0], state[5], state[10], state[15]);
+        quarter(state[1], state[6], state[11], state[12]);
+        quarter(state[2], state[7], state[8], state[13]);
+        quarter(state[3], state[4], state[9], state[14]);
+    }
+    QByteArray out;
+    out.reserve(32);
+    for (int i : {0, 1, 2, 3, 12, 13, 14, 15}) {
+        const quint32 word = state[i];
+        out += static_cast<char>(word & 0xff);
+        out += static_cast<char>((word >> 8) & 0xff);
+        out += static_cast<char>((word >> 16) & 0xff);
+        out += static_cast<char>((word >> 24) & 0xff);
+    }
+    return out;
+}
+
+bool xchacha20Poly1305(bool encrypt, const QByteArray &key, const QByteArray &nonce24,
+                       const QByteArray &aad, const QByteArray &input, QByteArray *output) {
+    if (key.size() != 32 || nonce24.size() != 24)
+        return false;
+    if (!encrypt && input.size() < 16)
+        return false;
+    const QByteArray subkey = hchacha20(key, nonce24.left(16));
+    if (subkey.size() != 32)
+        return false;
+    QByteArray nonce12(12, '\0');
+    std::memcpy(nonce12.data() + 4, nonce24.constData() + 16, 8);
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
+                                                                        EVP_CIPHER_CTX_free);
+    if (!ctx)
+        return false;
+    const int mode = encrypt ? 1 : 0;
+    if (EVP_CipherInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr, nullptr, nullptr, mode) != 1
+        || EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) != 1
+        || EVP_CipherInit_ex(ctx.get(), nullptr, nullptr,
+                             reinterpret_cast<const unsigned char *>(subkey.constData()),
+                             reinterpret_cast<const unsigned char *>(nonce12.constData()), mode) != 1)
+        return false;
+    int aadWritten = 0;
+    if (!aad.isEmpty()
+        && EVP_CipherUpdate(ctx.get(), nullptr, &aadWritten,
+                            reinterpret_cast<const unsigned char *>(aad.constData()),
+                            aad.size()) != 1)
+        return false;
+
+    const QByteArray ciphertext = encrypt ? input : input.left(input.size() - 16);
+    const QByteArray tag = encrypt ? QByteArray() : input.right(16);
+
+    // The tag is only checked while decrypting, so hand it over before the final call.
+    if (!encrypt
+        && EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 16,
+                               const_cast<char *>(tag.constData())) != 1)
+        return false;
+
+    QByteArray plain(ciphertext.size() + 16, '\0');
+    int written = 0;
+    if (EVP_CipherUpdate(ctx.get(), reinterpret_cast<unsigned char *>(plain.data()), &written,
+                         reinterpret_cast<const unsigned char *>(ciphertext.constData()),
+                         ciphertext.size()) != 1)
+        return false;
+    int finalWritten = 0;
+    if (EVP_CipherFinal_ex(ctx.get(), reinterpret_cast<unsigned char *>(plain.data()) + written,
+                           &finalWritten) != 1)
+        return false;
+    plain.resize(written + finalWritten);
+
+    if (encrypt) {
+        QByteArray outTag(16, '\0');
+        if (EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, 16, outTag.data()) != 1)
+            return false;
+        *output = plain + outTag;
+    } else {
+        *output = plain;
+    }
+    return true;
+}
+
+bool scryptKey(const QString &password, const QByteArray &salt, quint8 logN, QByteArray *key) {
+    if (salt.size() < 8 || salt.size() > 64 || logN < 1 || logN > 30)
+        return false;
+    const QString normalized = password.normalized(QString::NormalizationForm_KC);
+    const QByteArray utf8 = normalized.toUtf8();
+    QByteArray out(32, '\0');
+    const quint64 N = quint64(1) << logN;
+    if (EVP_PBE_scrypt(utf8.constData(), static_cast<size_t>(utf8.size()),
+                       reinterpret_cast<const unsigned char *>(salt.constData()),
+                       static_cast<size_t>(salt.size()), N, 8, 1,
+                       1024ull * 1024ull * 1024ull,
+                       reinterpret_cast<unsigned char *>(out.data()),
+                       static_cast<size_t>(out.size())) != 1)
+        return false;
+    *key = out;
+    return true;
+}
+
+} // namespace
+
+QString encryptNcryptsec(const QByteArray &seckey, const QString &password, quint8 logN) {
+    if (seckey.size() != 32)
+        return {};
+    const QByteArray salt = randomBytes(16);
+    const QByteArray nonce = randomBytes(24);
+    const quint8 security = 0x02;
+    QByteArray key;
+    if (!scryptKey(password, salt, logN, &key))
+        return {};
+    QByteArray cipher;
+    if (!xchacha20Poly1305(true, key, nonce, QByteArray(1, static_cast<char>(security)), seckey, &cipher))
+        return {};
+    QByteArray data;
+    data += static_cast<char>(0x02);
+    data += static_cast<char>(logN);
+    data += salt;
+    data += nonce;
+    data += static_cast<char>(security);
+    data += cipher;
+    if (data.size() != 91)
+        return {};
+    return encodeBech32(QStringLiteral("ncryptsec"), data);
+}
+
+bool decryptNcryptsec(const QString &token, const QString &password, QByteArray *seckey) {
+    const Entity entity = decodeBech32(token.trimmed());
+    if (!entity.valid || entity.hrp != QLatin1String("ncryptsec") || entity.data.size() != 91)
+        return false;
+    const QByteArray data = entity.data;
+    if (static_cast<unsigned char>(data[0]) != 0x02)
+        return false;
+    const quint8 logN = static_cast<quint8>(data[1]);
+    const QByteArray salt = data.mid(2, 16);
+    const QByteArray nonce = data.mid(18, 24);
+    const QByteArray aad = data.mid(42, 1);
+    const QByteArray cipher = data.mid(43);
+    QByteArray key;
+    if (!scryptKey(password, salt, logN, &key))
+        return false;
+    QByteArray plain;
+    if (!xchacha20Poly1305(false, key, nonce, aad, cipher, &plain) || plain.size() != 32)
+        return false;
+    *seckey = plain;
+    return true;
 }
 
 QString encodeNpub(const QByteArray &pubkey) { return encodeBech32("npub", pubkey); }
@@ -1045,6 +1240,52 @@ QString encodeNevent(const QByteArray &eventId, const QStringList &relays, const
         data += author;
     }
     return encodeBech32("nevent", data);
+}
+
+namespace {
+
+// One NIP-19 TLV entry: type and length are one byte each.
+void tlv(QByteArray *out, quint8 type, const QByteArray &value) {
+    out->append(static_cast<char>(type));
+    out->append(static_cast<char>(value.size()));
+    out->append(value);
+}
+
+void tlvRelays(QByteArray *out, const QStringList &relays) {
+    for (const QString &relay : relays) {
+        const QByteArray bytes = relay.toUtf8();
+        if (bytes.isEmpty() || bytes.size() > 255)
+            continue;
+        tlv(out, 1, bytes);
+    }
+}
+
+} // namespace
+
+QString encodeNprofile(const QByteArray &pubkey, const QStringList &relays) {
+    if (pubkey.size() != 32)
+        return {};
+    QByteArray data;
+    tlv(&data, 0, pubkey);
+    tlvRelays(&data, relays);
+    return encodeBech32("nprofile", data);
+}
+
+QString encodeNaddr(int kind, const QByteArray &pubkey, const QString &identifier,
+                    const QStringList &relays) {
+    if (pubkey.size() != 32 || kind < 0 || kind > 0xFFFFFFFFu)
+        return {};
+    QByteArray data;
+    tlv(&data, 0, identifier.toUtf8());
+    tlvRelays(&data, relays);
+    tlv(&data, 2, pubkey);
+    QByteArray kindBytes;
+    kindBytes.append(static_cast<char>((kind >> 24) & 0xFF));
+    kindBytes.append(static_cast<char>((kind >> 16) & 0xFF));
+    kindBytes.append(static_cast<char>((kind >> 8) & 0xFF));
+    kindBytes.append(static_cast<char>(kind & 0xFF));
+    tlv(&data, 3, kindBytes);
+    return encodeBech32("naddr", data);
 }
 
 Entity parseInput(const QString &text) {

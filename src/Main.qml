@@ -120,12 +120,14 @@ ApplicationWindow {
     readonly property bool anyDialog: composeDialog.opened || identityDialog.opened
                                       || relaysDialog.opened || discardDialog.opened
                                       || identityConfirmDialog.opened || quitDialog.opened
-                                      || profileDialog.opened
+                                      || profileDialog.opened || searchDialog.opened
     readonly property bool singleKeys: !anyDialog && !help.opened
     readonly property var selected: backend.selectedNote
     readonly property bool composeDirty: composeField.text.trim().length > 0
+                                      || composeSubject.text.trim().length > 0
     property string lastSelectedNoteId: ""
     property var profileData: ({})
+    property string composeTarget: ""
 
     onClosing: function(close) {
         if (backend.publishing) {
@@ -159,7 +161,30 @@ ApplicationWindow {
             openIdentity()
             return
         }
+        win.composeTarget = ""
         composeDialog.open()
+    }
+
+    function openDirectMessage(pubkey) {
+        if (!backend.canPublish) {
+            openIdentity()
+            return
+        }
+        if (!pubkey)
+            return
+        win.composeTarget = pubkey
+        composeDialog.open()
+    }
+
+    function reactionText() {
+        var list = win.selected.reactions || []
+        var parts = []
+        for (var i = 0; i < list.length; ++i) {
+            var entry = list[i]
+            if (entry && entry.emoji)
+                parts.push(entry.emoji + " " + entry.count)
+        }
+        return parts.join("   ")
     }
 
     function openReply() {
@@ -224,7 +249,7 @@ ApplicationWindow {
     Shortcut { sequence: "End"; enabled: win.singleKeys; onActivated: backend.selectIndex(backend.noteCount - 1) }
     Shortcut { sequence: "Return"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: win.mode = win.mode === 0 ? 1 : 0 }
     Shortcut { sequence: "Escape"; enabled: !win.anyDialog && !help.opened && win.mode === 1; onActivated: win.mode = 0 }
-    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.timelinePubkey !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else if (backend.timelinePubkey !== "") backend.clearUserTimeline(); else backend.clearError() } }
+    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.timelinePubkey !== "" || backend.searchQuery !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else if (backend.timelinePubkey !== "") backend.clearUserTimeline(); else if (backend.searchQuery !== "") backend.clearSearch(); else backend.clearError() } }
     Shortcut { sequence: "F"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.toggleFollow() }
     Shortcut { sequence: "T"; enabled: win.singleKeys && (backend.hasIdentity || backend.timelinePubkey !== ""); onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
     Shortcut { sequence: "U"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: backend.viewUserTimeline(win.selected.pubkey || "") }
@@ -232,6 +257,8 @@ ApplicationWindow {
     Shortcut { sequence: "Shift+R"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: win.openReply() }
     Shortcut { sequence: "R"; enabled: win.singleKeys; onActivated: win.openRelays() }
     Shortcut { sequence: "I"; enabled: win.singleKeys; onActivated: win.openIdentity() }
+    Shortcut { sequence: "/"; enabled: win.singleKeys; onActivated: searchDialog.open() }
+    Shortcut { sequence: "M"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: win.openDirectMessage(win.selected.pubkey || "") }
     Shortcut { sequence: "C"; enabled: win.singleKeys && backend.noteCount > 0 && !win.selected.locked; onActivated: backend.copyText(win.selected.content || "") }
     Shortcut { sequence: "Ctrl+Return"; enabled: composeDialog.opened; onActivated: composeDialog.tryPublish() }
 
@@ -250,6 +277,9 @@ ApplicationWindow {
         function onPublishFinished(ok, error) {
             if (ok && composeDialog.opened) {
                 composeField.text = ""
+                composeSubject.text = ""
+                composeDialog.sensitive = false
+                win.composeTarget = ""
                 composeDialog.close()
             }
         }
@@ -839,6 +869,40 @@ ApplicationWindow {
                                             focusPolicy: Qt.NoFocus
                                             onClicked: backend.viewUserTimeline(win.selected.pubkey || "")
                                         }
+                                        PanelButton {
+                                            id: reactButton
+                                            objectName: "reactButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: qsTr("React")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.react("+")
+                                        }
+                                        PanelButton {
+                                            id: repostButton
+                                            objectName: "repostButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: win.selected.repostedByMe === true ? qsTr("Reposted") : qsTr("Repost")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.repostNote()
+                                        }
+                                        PanelButton {
+                                            id: deleteButton
+                                            objectName: "deleteButton"
+                                            visible: win.selected.own === true && win.selected.encrypted !== true
+                                            text: qsTr("Delete")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.deleteNote()
+                                        }
+                                    }
+
+                                    PlainLabel {
+                                        objectName: "reactionSummary"
+                                        Layout.fillWidth: true
+                                        visible: win.reactionText() !== ""
+                                        wrapMode: Text.WordWrap
+                                        text: win.reactionText()
+                                        color: win.muted
+                                        font.pixelSize: win.fontSize("body", 12)
                                     }
 
                                     Item { Layout.fillHeight: true }
@@ -1134,6 +1198,78 @@ ApplicationWindow {
     // Compose a note. The draft lives in the field until it is published or
     // explicitly discarded.
     Dialog {
+        id: searchDialog
+        objectName: "searchDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: win.dialogPadding
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle {
+            color: win.bg
+            border.color: win.line
+            border.width: 1
+        }
+        onOpened: {
+            searchField.text = backend.searchQuery
+            searchField.forceActiveFocus()
+        }
+
+        ColumnLayout {
+            implicitWidth: Math.min(Math.round(460 * win.layoutScale), win.dialogMaxWidth)
+            spacing: 12
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            PlainLabel {
+                Layout.fillWidth: true
+                text: qsTr("Search notes")
+                font.pixelSize: win.fontSize("heading", 18)
+                font.bold: true
+            }
+            TextField {
+                id: searchField
+                objectName: "searchField"
+                Layout.fillWidth: true
+                placeholderText: qsTr("Search relays (NIP-50)")
+                placeholderTextColor: win.muted
+                color: win.fg
+                font.pixelSize: win.fontSize("body", 13)
+                selectByMouse: true
+                onAccepted: {
+                    backend.search(searchField.text)
+                    searchDialog.close()
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Item { Layout.fillWidth: true }
+                PanelButton {
+                    objectName: "clearSearchButton"
+                    text: qsTr("Clear search")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: {
+                        backend.clearSearch()
+                        searchDialog.close()
+                    }
+                }
+                PanelButton {
+                    objectName: "runSearchButton"
+                    text: qsTr("Search")
+                    highlighted: true
+                    focusPolicy: Qt.NoFocus
+                    onClicked: {
+                        backend.search(searchField.text)
+                        searchDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
         id: composeDialog
         objectName: "composeDialog"
         anchors.centerIn: Overlay.overlay
@@ -1143,6 +1279,7 @@ ApplicationWindow {
         closePolicy: backend.publishing ? Popup.NoAutoClose : Popup.CloseOnEscape
         property real customEditorWidth: -1
         property real customEditorHeight: -1
+        property bool sensitive: false
         readonly property real minimumEditorWidth: Math.min(Math.round(320 * win.layoutScale), win.dialogMaxWidth)
         readonly property real minimumEditorHeight: Math.round(110 * win.layoutScale)
         readonly property real editorWidth: customEditorWidth > 0
@@ -1158,6 +1295,7 @@ ApplicationWindow {
         }
         onOpened: {
             backend.clearError()
+            sensitive = false
             composeField.forceActiveFocus()
             Qt.callLater(win.ensureFocusVisible)
         }
@@ -1171,7 +1309,13 @@ ApplicationWindow {
         function tryPublish() {
             if (backend.publishing || !win.composeDirty)
                 return
-            backend.publishNote(composeField.text)
+            if (win.composeTarget !== "") {
+                if (backend.sendMessage(win.composeTarget, composeField.text, composeSubject.text, ""))
+                    win.composeTarget = ""
+                composeDialog.close()
+                return
+            }
+            backend.publishNote(composeField.text, composeSubject.text, sensitive)
         }
 
         Flickable {
@@ -1204,7 +1348,8 @@ ApplicationWindow {
 
                 PlainLabel {
                     Layout.fillWidth: true
-                    text: backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
+                    text: win.composeTarget !== "" ? qsTr("Private message")
+                          : backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
                           ? qsTr("Reply") : qsTr("New note")
                     font.pixelSize: win.fontSize("heading", 18)
                     font.bold: true
@@ -1226,6 +1371,18 @@ ApplicationWindow {
                     maximumLineCount: 2
                     elide: Text.ElideRight
                     font.pixelSize: win.fontSize("body", 12)
+                }
+
+                TextField {
+                    id: composeSubject
+                    objectName: "composeSubject"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Subject (optional)")
+                    placeholderTextColor: win.muted
+                    color: win.fg
+                    font.pixelSize: win.fontSize("body", 13)
+                    selectByMouse: true
+                    readOnly: backend.publishing
                 }
 
                 Item {
@@ -1337,6 +1494,16 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 10
+
+                    PanelButton {
+                        id: sensitiveButton
+                        objectName: "sensitiveButton"
+                        text: composeDialog.sensitive ? qsTr("Sensitive") : qsTr("Mark sensitive")
+                        highlighted: composeDialog.sensitive
+                        focusPolicy: Qt.NoFocus
+                        enabled: !backend.publishing
+                        onClicked: composeDialog.sensitive = !composeDialog.sensitive
+                    }
 
                     Item { Layout.fillWidth: true }
 
@@ -1625,6 +1792,18 @@ ApplicationWindow {
                             backend.viewUserTimeline(pubkey)
                         }
                     }
+                    PanelButton {
+                        id: profileMessageButton
+                        objectName: "profileMessageButton"
+                        visible: (win.profileData.pubkey || "") !== "" && backend.canPublish
+                        text: qsTr("Message")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: {
+                            var pubkey = win.profileData.pubkey || ""
+                            profileDialog.close()
+                            win.openDirectMessage(pubkey)
+                        }
+                    }
                     Item { Layout.fillWidth: true }
                     PanelButton {
                         id: closeProfileButton
@@ -1857,6 +2036,58 @@ ApplicationWindow {
                 }
 
                 PlainLabel {
+                    text: qsTr("Encrypted key (NIP-49)")
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    TextField {
+                        id: ncryptPasswordField
+                        objectName: "ncryptPasswordField"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Password")
+                        echoMode: TextInput.Password
+                        font.pixelSize: win.fontSize("body", 12)
+                    }
+                    PanelButton {
+                        id: exportNcryptButton
+                        objectName: "exportNcryptButton"
+                        visible: backend.canPublish
+                        text: qsTr("Export")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: {
+                            var token = backend.exportNcryptsec(ncryptPasswordField.text)
+                            if (token !== "")
+                                backend.copyText(token)
+                        }
+                    }
+                }
+                TextField {
+                    id: ncryptField
+                    objectName: "ncryptField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("ncryptsec1…")
+                    font.pixelSize: win.fontSize("body-small", 11)
+                    selectByMouse: true
+                }
+                PanelButton {
+                    id: importNcryptButton
+                    objectName: "importNcryptButton"
+                    text: qsTr("Import encrypted key")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: {
+                        if (backend.importNcryptsec(ncryptField.text, ncryptPasswordField.text)) {
+                            ncryptField.text = ""
+                            ncryptPasswordField.text = ""
+                            identityDialog.close()
+                        }
+                    }
+                }
+
+                PlainLabel {
                     id: identityError
                     objectName: "identityError"
                     Layout.fillWidth: true
@@ -2015,6 +2246,7 @@ ApplicationWindow {
         }
         onOpened: {
             backend.clearError()
+            backend.requestRelayInfo()
             relayField.forceActiveFocus()
             Qt.callLater(win.ensureFocusVisible)
         }
@@ -2137,6 +2369,31 @@ ApplicationWindow {
                 }
 
                 PlainLabel {
+                    objectName: "relayInfoList"
+                    Layout.fillWidth: true
+                    visible: backend.relayInfo.length > 0
+                    wrapMode: Text.Wrap
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                    text: {
+                        var lines = []
+                        var entries = backend.relayInfo || []
+                        for (var i = 0; i < entries.length; ++i) {
+                            var info = entries[i]
+                            var line = info.url || ""
+                            if (info.name)
+                                line += " · " + info.name
+                            if (info.supportedNips && info.supportedNips.length > 0)
+                                line += " · NIP-" + info.supportedNips.join(", NIP-")
+                            if (info.authRequired)
+                                line += " · " + qsTr("auth required")
+                            lines.push(line)
+                        }
+                        return lines.join("\n")
+                    }
+                }
+
+                PlainLabel {
                     id: relaysError
                     objectName: "relaysError"
                     Layout.fillWidth: true
@@ -2150,6 +2407,15 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 10
+
+                    PanelButton {
+                        id: publishRelayListButton
+                        objectName: "publishRelayListButton"
+                        visible: backend.canPublish
+                        text: backend.relayListPublished ? qsTr("Relay list published") : qsTr("Publish relay list")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: backend.publishRelayList()
+                    }
 
                     Item { Layout.fillWidth: true }
 
@@ -2304,6 +2570,8 @@ ApplicationWindow {
                         { keys: "U", action: qsTr("View the selected note's author timeline") },
                         { keys: "Shift+R", action: qsTr("Reply to the selected note") },
                         { keys: "C", action: qsTr("Copy the selected note's text") },
+                        { keys: "/", action: qsTr("Search notes on relays (NIP-50)") },
+                        { keys: "M", action: qsTr("Send a private message to the author") },
                         { keys: "R", action: qsTr("Manage relays") },
                         { keys: "I", action: qsTr("Identity and keys") },
                         { keys: "Ctrl+Return", action: qsTr("Publish the note from the editor") },

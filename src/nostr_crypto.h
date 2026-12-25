@@ -34,6 +34,7 @@ struct Entity {
     QByteArray data;
     QByteArray pubkey;
     QByteArray eventId;
+    QString identifier; // naddr: the "d" tag value of the addressable event
     QStringList relays;
     int kind = -1;
     bool valid = false;
@@ -46,6 +47,14 @@ QString encodeNsec(const QByteArray &seckey);
 QString encodeNote(const QByteArray &eventId);
 QString encodeNevent(const QByteArray &eventId, const QStringList &relays = {},
                      const QByteArray &author = {});
+QString encodeNprofile(const QByteArray &pubkey, const QStringList &relays = {});
+// NIP-19 naddr: the coordinate of an addressable event (kind:pubkey:d).
+QString encodeNaddr(int kind, const QByteArray &pubkey, const QString &identifier,
+                    const QStringList &relays = {});
+// NIP-49 encrypted private keys (scrypt + XChaCha20-Poly1305).
+QString encryptNcryptsec(const QByteArray &seckey, const QString &password, quint8 logN = 16);
+bool decryptNcryptsec(const QString &token, const QString &password, QByteArray *seckey);
+
 // Accepts npub/nsec/note/nevent/nprofile, or raw 64-character hex.
 Entity parseInput(const QString &text);
 
