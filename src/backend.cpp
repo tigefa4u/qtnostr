@@ -88,6 +88,7 @@ constexpr int kMetaFeedLimit = 400;
 constexpr int kSearchFeedLimit = 200;
 constexpr int kMaxCustomEmoji = 400;
 constexpr int kEventsPerFlush = 50;
+constexpr int kEventFlushIntervalMs = 16;
 constexpr int kLinkPreviewTimeoutMs = 8000;
 constexpr qsizetype kMaxLinkPreviewBytes = 2 * 1024 * 1024;
 constexpr qint64 kMaxUploadBytes = 100 * 1024 * 1024;
@@ -895,7 +896,7 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     connect(&m_stateSaveTimer, &QTimer::timeout, this, &Backend::saveStateNow);
 
     m_eventTimer.setSingleShot(true);
-    m_eventTimer.setInterval(50);
+    m_eventTimer.setInterval(kEventFlushIntervalMs);
     connect(&m_eventTimer, &QTimer::timeout, this, &Backend::flushPendingEvents);
 
     m_loadingTimer.setSingleShot(true);
@@ -948,6 +949,11 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     connect(&m_pool, &RelayPool::authRequested, this, &Backend::sendRelayAuth);
 
     connect(&m_pool, &RelayPool::eventReceived, this, [this](const QJsonObject &object) {
+        const QString id = object.value(QStringLiteral("id")).toString().toLower();
+        if (!id.isEmpty() && (m_pendingEventIds.contains(id) || m_events.contains(id)))
+            return;
+        if (!id.isEmpty())
+            m_pendingEventIds.insert(id);
         m_pendingEvents.append(object);
         if (!m_eventTimer.isActive())
             m_eventTimer.start();
@@ -1229,11 +1235,8 @@ void Backend::saveStateNow() {
         return a.createdAt > b.createdAt;
     });
     QJsonArray eventArray;
-    for (const nostr::Event &event : events) {
-        if (eventArray.size() >= kMaxEvents)
-            break;
+    for (const nostr::Event &event : events)
         eventArray.append(event.toJson());
-    }
     QJsonArray profileArray;
     for (auto it = m_profiles.begin(); it != m_profiles.end(); ++it) {
         QJsonObject entry;
@@ -2298,8 +2301,13 @@ void Backend::flushPendingEvents() {
         return;
     const int batch = qMin(pending.size(), kEventsPerFlush);
     m_batchingEvents = true;
-    for (int i = 0; i < batch; ++i)
-        handleEventObject(pending.at(i));
+    for (int i = 0; i < batch; ++i) {
+        const QJsonObject &object = pending.at(i);
+        handleEventObject(object);
+        const QString id = object.value(QStringLiteral("id")).toString().toLower();
+        if (!id.isEmpty())
+            m_pendingEventIds.remove(id);
+    }
     m_batchingEvents = false;
     for (int i = batch; i < pending.size(); ++i)
         m_pendingEvents.append(pending.at(i));
@@ -2381,7 +2389,7 @@ void Backend::handleEventObject(const QJsonObject &object) {
     else if (isReferencedEvent(event.id)) {
         m_events.insert(event.id, event);
         if (m_events.size() > kMaxEvents)
-            pruneEvents();
+            pruneEvents(event.id);
         rebuildFeed();
         scheduleMetadataRequest();
         scheduleStateSave();
@@ -2451,10 +2459,13 @@ void Backend::ingestNote(const nostr::Event &event) {
         return;
     indexEventMeta(event);
     const bool referenced = isReferencedEvent(event.id);
+    const bool inFeed = includeInFeed(event);
+    if (inFeed)
+        m_pendingFeedIds.insert(event.id);
     m_events.insert(event.id, event);
     if (m_events.size() > kMaxEvents)
-        pruneEvents();
-    if (includeInFeed(event) || referenced) {
+        pruneEvents(event.id);
+    if (inFeed || referenced) {
         rebuildFeed();
         scheduleMetadataRequest();
         scheduleVerification();
@@ -2468,10 +2479,13 @@ void Backend::ingestPrivateEvent(const nostr::Event &event) {
     const PrivateNote privateNote = decryptPrivateNote(event);
     if (!privateNote.involved)
         return;
+    const bool inFeed = includeInFeed(event);
+    if (inFeed)
+        m_pendingFeedIds.insert(event.id);
     m_events.insert(event.id, event);
     if (m_events.size() > kMaxEvents)
-        pruneEvents();
-    if (includeInFeed(event)) {
+        pruneEvents(event.id);
+    if (inFeed) {
         rebuildFeed();
         scheduleMetadataRequest();
         scheduleStateSave();
@@ -2627,14 +2641,26 @@ bool Backend::includeInFeed(const nostr::Event &event) const {
     return m_follows.contains(event.pubkey) || event.pubkey == m_pubkey;
 }
 
-void Backend::pruneEvents() {
-    QList<QPair<qint64, QString>> ordered;
-    ordered.reserve(m_events.size());
-    for (auto it = m_events.constBegin(); it != m_events.constEnd(); ++it)
-        ordered.append({it->createdAt, it.key()});
-    std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-    while (ordered.size() > kMaxEvents)
-        m_events.remove(ordered.takeLast().second);
+void Backend::pruneEvents(const QString &keepId) {
+    constexpr int kPruneSlack = 64;
+    if (m_events.size() <= kMaxEvents + kPruneSlack)
+        return;
+    QList<QPair<qint64, QString>> candidates;
+    candidates.reserve(m_events.size());
+    for (auto it = m_events.constBegin(); it != m_events.constEnd(); ++it) {
+        if (it.key() == keepId || m_feedEventIds.contains(it.key())
+            || m_pendingFeedIds.contains(it.key()))
+            continue;
+        candidates.append({it->createdAt, it.key()});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
+        if (a.first != b.first)
+            return a.first < b.first;
+        return a.second < b.second;
+    });
+    int excess = int(m_events.size()) - kMaxEvents;
+    for (int i = 0; i < candidates.size() && excess > 0; ++i, --excess)
+        m_events.remove(candidates.at(i).second);
 }
 
 QString Backend::profileName(const QString &pubkey) const {
@@ -2905,27 +2931,36 @@ void Backend::rebuildFeed() {
     });
     if (visible.size() > 300)
         visible.resize(300);
+    QSet<QString> feedIds;
+    feedIds.reserve(visible.size());
+    for (const VisibleNote &entry : visible)
+        feedIds.insert(entry.event.id);
+    m_feedEventIds = feedIds;
+    m_pendingFeedIds.clear();
     QVariantList notes;
     notes.reserve(visible.size());
     for (const VisibleNote &entry : visible)
         notes.append(noteToMap(entry.event));
     const int oldSelected = m_selected;
-    m_notes = notes;
     int nextSelected = -1;
     if (!previousId.isEmpty()) {
-        for (int i = 0; i < m_notes.size(); ++i) {
-            if (m_notes.at(i).toMap().value(QStringLiteral("id")).toString() == previousId) {
+        for (int i = 0; i < notes.size(); ++i) {
+            if (notes.at(i).toMap().value(QStringLiteral("id")).toString() == previousId) {
                 nextSelected = i;
                 break;
             }
         }
     }
-    if (nextSelected < 0 && !m_notes.isEmpty())
-        nextSelected = qBound(0, oldSelected, m_notes.size() - 1);
+    if (nextSelected < 0 && !notes.isEmpty())
+        nextSelected = qBound(0, oldSelected, notes.size() - 1);
+    const bool unchanged = m_notes == notes && m_selected == nextSelected;
+    m_notes = notes;
     m_selected = nextSelected;
     scheduleReferenceRequest();
     scheduleLinkPreviewRequest();
     scheduleStatusRequest();
+    if (unchanged)
+        return;
     emit notesChanged();
     emit selectionChanged();
 }
@@ -5312,6 +5347,8 @@ QString Backend::shortKey(const QString &text) const {
 void Backend::cancelPendingOperations() {
     m_eventTimer.stop();
     m_pendingEvents.clear();
+    m_pendingEventIds.clear();
+    m_pendingFeedIds.clear();
     m_feedRebuildPending = false;
     m_publishTimer.stop();
     if (m_publishing) {

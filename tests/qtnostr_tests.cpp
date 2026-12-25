@@ -2341,6 +2341,38 @@ private slots:
         QCOMPARE(backend.noteCount(), 2);
     }
 
+    void followingTimelineSurvivesCacheCap() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray me = keyOf('\x10'), alice = keyOf('\x21'), bob = keyOf('\x32');
+        QVERIFY(backend.importIdentity(nostr::encodeNsec(me)));
+        const Event contacts = Event::createSigned(
+            3, QString(), {{QStringLiteral("p"), pubkeyOf(alice)}}, me, 2000);
+        backend.ingestEvent(contacts.toJson());
+
+        // A busy public cache fills past the cap with events older follows don't select.
+        for (int i = 0; i < 2100; ++i)
+            backend.ingestEvent(Event::createSigned(1, QStringLiteral("public %1").arg(i), {}, bob,
+                                                    10000 + i).toJson());
+        // Followed notes can be older than every one of those. They must stay visible.
+        constexpr int kOldNotes = 70;
+        for (int i = 0; i < kOldNotes; ++i)
+            backend.ingestEvent(Event::createSigned(1, QStringLiteral("old note %1").arg(i), {}, alice,
+                                                    500 + i).toJson());
+        QCOMPARE(backend.noteCount(), kOldNotes);
+        QCOMPARE(backend.notes().first().toMap().value("content").toString(),
+                 QStringLiteral("old note 69"));
+        QCOMPARE(backend.notes().last().toMap().value("content").toString(),
+                 QStringLiteral("old note 0"));
+
+        backend.flushState();
+        Backend reloaded(dir.path() + "/config", dir.path() + "/state");
+        QCOMPARE(reloaded.noteCount(), kOldNotes);
+        QCOMPARE(reloaded.notes().last().toMap().value("content").toString(),
+                 QStringLiteral("old note 0"));
+    }
+
     void publishesNotesAndFollowsOverARelay() {
         using namespace nostr;
         FakeRelay relay;

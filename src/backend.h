@@ -354,7 +354,7 @@ private:
     void rebuildFeed();
     bool includeInFeed(const nostr::Event &event) const;
     QVariantMap noteToMap(const nostr::Event &event) const;
-    void pruneEvents();
+    void pruneEvents(const QString &keepId = QString());
 
     // NIP-01 addressable events: one version per kind, pubkey, and d tag.
     bool shouldReplaceAddressable(const nostr::Event &event) const;
@@ -519,6 +519,9 @@ private:
     QTimer m_stateSaveTimer;
     QTimer m_eventTimer;
     QList<QJsonObject> m_pendingEvents;
+    QSet<QString> m_pendingEventIds;
+    QSet<QString> m_feedEventIds;
+    QSet<QString> m_pendingFeedIds;
     QTimer m_loadingTimer;
     QTimer m_metaTimer;
     QTimer m_refTimer;
