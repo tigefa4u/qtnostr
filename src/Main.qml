@@ -913,6 +913,16 @@ ApplicationWindow {
         focus: true
         padding: win.dialogPadding
         closePolicy: backend.publishing ? Popup.NoAutoClose : Popup.CloseOnEscape
+        property real customEditorWidth: -1
+        property real customEditorHeight: -1
+        readonly property real minimumEditorWidth: Math.min(Math.round(320 * win.layoutScale), win.dialogMaxWidth)
+        readonly property real minimumEditorHeight: Math.round(110 * win.layoutScale)
+        readonly property real editorWidth: customEditorWidth > 0
+                                                ? Math.min(customEditorWidth, win.dialogMaxWidth)
+                                                : Math.min(Math.round(560 * win.layoutScale), win.dialogMaxWidth)
+        readonly property real editorHeight: customEditorHeight > 0
+                                                 ? customEditorHeight
+                                                 : Math.round(180 * win.layoutScale)
         background: Rectangle {
             color: win.bg
             border.color: win.line
@@ -939,7 +949,7 @@ ApplicationWindow {
         Flickable {
             id: composeFlick
             objectName: "composeFlick"
-            implicitWidth: composeBody.implicitWidth
+            implicitWidth: composeDialog.editorWidth
             implicitHeight: Math.min(composeBody.implicitHeight, win.dialogMaxHeight)
             contentWidth: width
             contentHeight: composeBody.implicitHeight
@@ -990,26 +1000,90 @@ ApplicationWindow {
                     font.pixelSize: win.fontSize("body", 12)
                 }
 
-                TextArea {
-                    id: composeField
-                    objectName: "composeField"
+                Item {
+                    id: composeEditorFrame
+                    objectName: "composeEditorFrame"
                     Layout.fillWidth: true
-                    implicitHeight: Math.round(180 * win.layoutScale)
-                    placeholderText: qsTr("What's on your mind?")
-                    placeholderTextColor: win.muted
-                    color: win.fg
-                    font.pixelSize: win.fontSize("title", 15)
-                    wrapMode: TextEdit.Wrap
-                    selectByMouse: true
-                    readOnly: backend.publishing
-                    background: Rectangle {
-                        color: win.panel
-                        border.width: 1
-                        border.color: composeField.activeFocus ? win.accentColor : win.line
+                    Layout.preferredHeight: composeDialog.editorHeight
+                    implicitHeight: composeDialog.editorHeight
+
+                    TextArea {
+                        id: composeField
+                        objectName: "composeField"
+                        anchors.fill: parent
+                        placeholderText: qsTr("What's on your mind?")
+                        placeholderTextColor: win.muted
+                        color: win.fg
+                        font.pixelSize: win.fontSize("title", 15)
+                        wrapMode: TextEdit.Wrap
+                        selectByMouse: true
+                        readOnly: backend.publishing
+                        background: Rectangle {
+                            color: win.panel
+                            border.width: 1
+                            border.color: composeField.activeFocus ? win.accentColor : win.line
+                        }
+                        onTextChanged: {
+                            if (backend.error !== "")
+                                backend.clearError()
+                        }
                     }
-                    onTextChanged: {
-                        if (backend.error !== "")
-                            backend.clearError()
+
+                    Item {
+                        id: composeResizeGrip
+                        objectName: "composeResizeGrip"
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        width: Math.max(20, Math.round(22 * win.layoutScale))
+                        height: width
+                        z: 2
+
+                        PlainLabel {
+                            anchors.centerIn: parent
+                            text: "◢"
+                            color: composeResizeGripMouse.containsMouse || composeResizeGripMouse.pressed
+                                   ? win.accentColor : win.muted
+                            font.pixelSize: win.fontSize("body-small", 11)
+                        }
+
+                        MouseArea {
+                            id: composeResizeGripMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.SizeFDiagCursor
+                            property real startX: 0
+                            property real startY: 0
+                            property real startWidth: 0
+                            property real startHeight: 0
+                            onPressed: function(mouse) {
+                                var point = mapToItem(win.contentItem, mouse.x, mouse.y)
+                                startX = point.x
+                                startY = point.y
+                                startWidth = composeDialog.editorWidth
+                                startHeight = composeDialog.editorHeight
+                                mouse.accepted = true
+                            }
+                            onPositionChanged: function(mouse) {
+                                if (!pressed)
+                                    return
+                                var point = mapToItem(win.contentItem, mouse.x, mouse.y)
+                                var dx = point.x - startX
+                                var dy = point.y - startY
+                                var chrome = composeBody.implicitHeight - composeDialog.editorHeight
+                                var maxHeight = Math.max(composeDialog.minimumEditorHeight,
+                                                         win.dialogMaxHeight - chrome)
+                                composeDialog.customEditorWidth = Math.max(
+                                    composeDialog.minimumEditorWidth,
+                                    Math.min(win.dialogMaxWidth, startWidth + dx))
+                                composeDialog.customEditorHeight = Math.max(
+                                    composeDialog.minimumEditorHeight,
+                                    Math.min(maxHeight, startHeight + dy))
+                            }
+                            onDoubleClicked: {
+                                composeDialog.customEditorWidth = -1
+                                composeDialog.customEditorHeight = -1
+                            }
+                        }
                     }
                 }
 

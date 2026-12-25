@@ -2331,6 +2331,78 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+
+    void windowResizesComposeBox() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        QVERIFY(backend.generateIdentity());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTest::keyClick(window, Qt::Key_N);
+        auto *composeDialog = window->findChild<QObject *>("composeDialog");
+        QVERIFY(composeDialog);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        auto *composeField = item(window->contentItem(), "composeField");
+        auto *grip = item(window->contentItem(), "composeResizeGrip");
+        QVERIFY(composeField);
+        QVERIFY(grip);
+        QTRY_VERIFY(composeField->width() > 0 && composeField->height() > 0);
+        const qreal startWidth = composeField->width();
+        const qreal startHeight = composeField->height();
+        QCOMPARE(qRound(startWidth), qRound(composeDialog->property("editorWidth").toReal()));
+        QCOMPARE(qRound(startHeight), qRound(composeDialog->property("editorHeight").toReal()));
+
+        const auto gripPoint = [&](const QPointF &offset) {
+            return grip->mapToItem(window->contentItem(),
+                                   QPointF(grip->width() / 2, grip->height() / 2) + offset).toPoint();
+        };
+        const QPoint start = gripPoint(QPointF(0, 0));
+        const QPoint grown = start + QPoint(120, 140);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(window, grown, 20);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, grown);
+
+        QTRY_VERIFY(composeField->width() > startWidth + 100);
+        QTRY_VERIFY(composeField->height() > startHeight + 120);
+        QVERIFY(composeDialog->property("editorWidth").toReal() < window->width());
+        QVERIFY(composeDialog->property("editorHeight").toReal() < window->height());
+
+        const QPoint shrinkStart = gripPoint(QPointF(0, 0));
+        const QPoint shrunk = shrinkStart - QPoint(900, 900);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, shrinkStart);
+        QTest::mouseMove(window, shrunk, 20);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, shrunk);
+        QTRY_COMPARE(qRound(composeField->height()),
+                     qRound(composeDialog->property("minimumEditorHeight").toReal()));
+        QTRY_COMPARE(qRound(composeField->width()),
+                     qRound(composeDialog->property("minimumEditorWidth").toReal()));
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
     void windowRendersOpenGraphLinkPreview() {
         using namespace nostr;
         FakeHttpServer server;

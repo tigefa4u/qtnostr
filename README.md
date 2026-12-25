@@ -49,7 +49,7 @@ Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit (asks first while a note is publishing) |
 
-In the editor, `Esc` or Cancel asks before discarding a draft; dismissing that question keeps the draft. The identity dialog asks before replacing or logging out of an identity, and the quit dialog warns while a note is still being published.
+In the editor, drag the bottom-right corner of the compose box to give long notes more room (double-click the corner to reset its size). `Esc` or Cancel asks before discarding a draft; dismissing that question keeps the draft. The identity dialog asks before replacing or logging out of an identity, and the quit dialog warns while a note is still being published.
 
 ## Command line
 
