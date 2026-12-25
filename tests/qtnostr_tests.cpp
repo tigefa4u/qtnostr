@@ -920,6 +920,28 @@ private slots:
             QCOMPARE(server.requests().size(), requestCount);
         }
 
+        // Large pages such as YouTube put Open Graph tags after hundreds of
+        // kilobytes of inline scripts, so previews must not stop at 512 KB.
+        const QByteArray largeFiller(900 * 1024, ' ');
+        server.addPage("/large",
+                       QByteArray("<html><head><!--") + largeFiller
+                           + "--><meta property=\"og:site_name\" content=\"YouTube\">"
+                             "<meta property=\"og:title\" content=\"A Christmas Story\">"
+                             "<meta property=\"og:description\" content=\"A holiday classic.\">"
+                             "</head><body></body></html>");
+        const Event large = Event::createSigned(
+            1, QStringLiteral("Watch %1").arg(server.url("/large")), {}, keyOf('\x21'), 2500);
+        backend.ingestEvent(large.toJson());
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("content")).toString(), large.content);
+        QTRY_VERIFY(!backend.selectedNote().value(QStringLiteral("linkPreviews")).toList().isEmpty());
+        const QVariantMap largePreview =
+            backend.selectedNote().value(QStringLiteral("linkPreviews")).toList().first().toMap();
+        QCOMPARE(largePreview.value(QStringLiteral("siteName")).toString(), QStringLiteral("YouTube"));
+        QCOMPARE(largePreview.value(QStringLiteral("title")).toString(),
+                 QStringLiteral("A Christmas Story"));
+        backend.selectIndex(1);
+
         // A page without Open Graph gets no card, and direct media links are
         // shown as media rather than fetched as pages.
         server.addPage("/plain",
