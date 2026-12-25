@@ -1022,6 +1022,193 @@ private slots:
         QTRY_VERIFY(feedRequestCount() > before);
     }
 
+
+    void userTimelineFetchesOnlyThatAuthorsNotes() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const QString alicePubkey = pubkeyOf(alice);
+        const Event first = Event::createSigned(1, QStringLiteral("Alice first"), {}, alice, 2000);
+        const Event bobNote = Event::createSigned(1, QStringLiteral("Bob note"), {}, bob, 3000);
+        const Event second = Event::createSigned(
+            1, QStringLiteral("Alice reply"), {{QStringLiteral("e"), first.id, QString(), QStringLiteral("root"), alicePubkey}},
+            alice, 4000);
+        relay.sendEvent(first.toJson());
+        relay.sendEvent(bobNote.toJson());
+        relay.sendEvent(second.toJson());
+        QTRY_COMPARE(backend.noteCount(), 3);
+
+        backend.viewUserTimeline(alicePubkey);
+        QCOMPARE(backend.timelinePubkey(), alicePubkey);
+        QCOMPARE(backend.noteCount(), 2);
+        for (const QVariant &value : backend.notes()) {
+            const QVariantMap note = value.toMap();
+            QCOMPARE(note.value(QStringLiteral("pubkey")).toString(), alicePubkey);
+            QVERIFY(note.value(QStringLiteral("id")).toString() == first.id
+                    || note.value(QStringLiteral("id")).toString() == second.id);
+        }
+
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("user-")));
+        bool userFilterSent = false;
+        for (const QJsonArray &array : relay.received) {
+            if (array.size() < 3 || array.at(0).toString() != QLatin1String("REQ")
+                || !array.at(1).toString().startsWith(QStringLiteral("user-")))
+                continue;
+            const QJsonObject filter = array.at(2).toObject();
+            if (filter.value(QStringLiteral("authors")).toArray().contains(QJsonValue(alicePubkey))
+                && filter.value(QStringLiteral("kinds")).toArray().contains(1))
+                userFilterSent = true;
+        }
+        QVERIFY(userFilterSent);
+
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        QCOMPARE(backend.timelineAuthor(), QStringLiteral("Alice"));
+
+        // Live notes from other authors stay out; this author's notes join.
+        const Event bobLive = Event::createSigned(1, QStringLiteral("Bob live"), {}, bob, 5000);
+        const Event aliceLive = Event::createSigned(1, QStringLiteral("Alice live"), {}, alice, 6000);
+        relay.sendEvent(bobLive.toJson());
+        relay.sendEvent(aliceLive.toJson());
+        QTRY_COMPARE(backend.noteCount(), 3);
+        bool hasAliceLive = false;
+        for (const QVariant &value : backend.notes()) {
+            const QVariantMap note = value.toMap();
+            QCOMPARE(note.value(QStringLiteral("pubkey")).toString(), alicePubkey);
+            QVERIFY(note.value(QStringLiteral("id")).toString() != bobLive.id);
+            hasAliceLive = hasAliceLive || note.value(QStringLiteral("id")).toString() == aliceLive.id;
+        }
+        QVERIFY(hasAliceLive);
+
+        const auto feedRequestCount = [&relay]() {
+            int count = 0;
+            for (const QJsonArray &array : relay.received) {
+                if (array.size() >= 2 && array.at(0).toString() == QLatin1String("REQ")
+                    && array.at(1).toString().startsWith(QStringLiteral("feed-")))
+                    ++count;
+            }
+            return count;
+        };
+        const int before = feedRequestCount();
+        backend.clearUserTimeline();
+        QVERIFY(backend.timelinePubkey().isEmpty());
+        QVERIFY(backend.timelineAuthor().isEmpty());
+        QCOMPARE(backend.noteCount(), 5);
+        QTRY_VERIFY(feedRequestCount() > before);
+    }
+
+    void repliesPublishNip10Tags() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+        QVERIFY(backend.generateIdentity());
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("feed-")));
+
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const QString alicePubkey = pubkeyOf(alice), bobPubkey = pubkeyOf(bob);
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        const Event root = Event::createSigned(1, QStringLiteral("Root note"), {}, alice, 2000);
+        backend.ingestEvent(root.toJson());
+        QCOMPARE(backend.noteCount(), 1);
+        backend.selectIndex(0);
+
+        QVERIFY(backend.startReply());
+        QCOMPARE(backend.replyTarget().value(QStringLiteral("id")).toString(), root.id);
+        QCOMPARE(backend.replyTarget().value(QStringLiteral("author")).toString(), QStringLiteral("Alice"));
+        QVERIFY(backend.replyTarget().value(QStringLiteral("preview")).toString().contains(QStringLiteral("Root note")));
+        QSignalSpy publishSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote(QStringLiteral("Direct reply")));
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy.count(), 1, 5000);
+        QCOMPARE(publishSpy.first().at(0).toBool(), true);
+        QVERIFY(backend.replyTarget().isEmpty());
+
+        QJsonObject published = relay.eventOfKind(1);
+        QVERIFY(!published.isEmpty());
+        bool ok = false;
+        Event reply = Event::fromJson(published, &ok);
+        QVERIFY(ok);
+        QVERIFY(reply.verifySignature());
+        QCOMPARE(reply.content, QStringLiteral("Direct reply"));
+        bool rootETag = false, replyETag = false, aliceP = false;
+        for (const QStringList &tag : reply.tags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("e")) {
+                if (tag.at(1) == root.id && tag.size() >= 4 && tag.at(3) == QLatin1String("root")) {
+                    rootETag = true;
+                    QCOMPARE(tag.value(4), alicePubkey);
+                }
+                if (tag.size() >= 4 && tag.at(3) == QLatin1String("reply"))
+                    replyETag = true;
+            }
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p") && tag.at(1) == alicePubkey)
+                aliceP = true;
+        }
+        QVERIFY(rootETag);
+        QVERIFY(!replyETag);
+        QVERIFY(aliceP);
+
+        // Replying to a reply keeps the thread root and tags the direct parent.
+        const Event mid = Event::createSigned(
+            1, QStringLiteral("Middle reply"),
+            {{QStringLiteral("e"), root.id, QString(), QStringLiteral("root"), alicePubkey},
+             {QStringLiteral("p"), alicePubkey}},
+            bob, 3000);
+        backend.ingestEvent(mid.toJson());
+        int midIndex = -1;
+        for (int i = 0; i < backend.noteCount(); ++i) {
+            if (backend.notes().at(i).toMap().value(QStringLiteral("id")).toString() == mid.id)
+                midIndex = i;
+        }
+        QVERIFY(midIndex >= 0);
+        backend.selectIndex(midIndex);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("id")).toString(), mid.id);
+        QVERIFY(backend.startReply());
+        QSignalSpy publishSpy2(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote(QStringLiteral("Nested reply")));
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy2.count(), 1, 5000);
+        QCOMPARE(publishSpy2.first().at(0).toBool(), true);
+        QVERIFY(backend.replyTarget().isEmpty());
+        QCOMPARE(relay.countEventsOfKind(1), 2);
+
+        published = relay.eventOfKind(1);
+        reply = Event::fromJson(published, &ok);
+        QVERIFY(ok);
+        QVERIFY(reply.verifySignature());
+        QCOMPARE(reply.content, QStringLiteral("Nested reply"));
+        QString rootMarkerId, replyMarkerId, rootMarkerPubkey, replyMarkerPubkey;
+        QSet<QString> pTags;
+        for (const QStringList &tag : reply.tags) {
+            if (tag.size() >= 4 && tag.first() == QLatin1String("e") && tag.at(3) == QLatin1String("root")) {
+                rootMarkerId = tag.at(1);
+                rootMarkerPubkey = tag.value(4);
+            }
+            if (tag.size() >= 4 && tag.first() == QLatin1String("e") && tag.at(3) == QLatin1String("reply")) {
+                replyMarkerId = tag.at(1);
+                replyMarkerPubkey = tag.value(4);
+            }
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p"))
+                pTags.insert(tag.at(1));
+        }
+        QCOMPARE(rootMarkerId, root.id);
+        QCOMPARE(rootMarkerPubkey, alicePubkey);
+        QCOMPARE(replyMarkerId, mid.id);
+        QCOMPARE(replyMarkerPubkey, bobPubkey);
+        QVERIFY(pTags.contains(bobPubkey));
+        QVERIFY(pTags.contains(alicePubkey));
+    }
+
     void linkPreviewsUseOpenGraphMetadata() {
         using namespace nostr;
         FakeHttpServer server;
@@ -2072,6 +2259,74 @@ private slots:
                                           Q_ARG(QString, QStringLiteral("hashtag:rust"))));
         QTRY_COMPARE(backend.hashtagFilter(), QStringLiteral("rust"));
         QTRY_COMPARE(backend.noteCount(), 1);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+
+    void windowShowsUserTimelineAndReplies() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray me = keyOf('\x10'), alice = keyOf('\x21'), bob = keyOf('\x32');
+        QVERIFY(backend.importIdentity(encodeNsec(me)));
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        const Event aliceNote = Event::createSigned(1, QStringLiteral("Alice note one"), {}, alice, 4000);
+        const Event bobNote = Event::createSigned(1, QStringLiteral("Bob note"), {}, bob, 3000);
+        const Event aliceNote2 = Event::createSigned(1, QStringLiteral("Alice note two"), {}, alice, 2000);
+        backend.ingestEvent(aliceNote.toJson());
+        backend.ingestEvent(bobNote.toJson());
+        backend.ingestEvent(aliceNote2.toJson());
+        QCOMPARE(backend.noteCount(), 3);
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("id")).toString(), aliceNote.id);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *timelineButton = item(window->contentItem(), "userTimelineButton");
+        QVERIFY(timelineButton);
+        QTRY_VERIFY(timelineButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(timelineButton, "clicked"));
+        QTRY_COMPARE(backend.timelinePubkey(), pubkeyOf(alice));
+        QTRY_COMPARE(backend.timelineAuthor(), QStringLiteral("Alice"));
+        QTRY_COMPARE(backend.noteCount(), 2);
+        for (const QVariant &value : backend.notes())
+            QCOMPARE(value.toMap().value(QStringLiteral("pubkey")).toString(), pubkeyOf(alice));
+
+        auto *replyButton = item(window->contentItem(), "replyButton");
+        QVERIFY(replyButton);
+        QTRY_VERIFY(replyButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(replyButton, "clicked"));
+        auto *composeDialog = window->findChild<QObject *>("composeDialog");
+        QVERIFY(composeDialog);
+        QTRY_VERIFY(composeDialog->property("opened").toBool());
+        QTRY_COMPARE(backend.replyTarget().value(QStringLiteral("id")).toString(), aliceNote.id);
+        QCOMPARE(backend.replyTarget().value(QStringLiteral("author")).toString(), QStringLiteral("Alice"));
+
+        auto *cancelButton = item(window->contentItem(), "cancelComposeButton");
+        QVERIFY(cancelButton);
+        QVERIFY(QMetaObject::invokeMethod(cancelButton, "clicked"));
+        QTRY_VERIFY(!composeDialog->property("opened").toBool());
+        QTRY_VERIFY(backend.replyTarget().isEmpty());
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

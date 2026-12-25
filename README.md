@@ -9,12 +9,14 @@ Read and write Nostr notes from the keyboard. Qtnostr is a small Omarchy desktop
 - **Read** the notes from the people you follow, or the public timeline, with relays fetched in the background. The feed is on the left and the selected note is on the right; Enter reads it full screen.
 - **Rich notes**: `http`/`https` links are clickable, image URLs (including NIP-92 `imeta` metadata) show inline previews, and video URLs show a preview card that starts playing only when asked. NIP-21 `nostr:` references (`nevent`, `note`, `npub`, `nprofile`, `naddr`) render as readable links (NIP-27), with inline preview cards for referenced notes fetched from relays. Web links with Open Graph metadata show a preview card with their title, description, site, and image. Inline `@npub` mentions resolve to the author's profile name, and `#hashtags` are clickable. Note text is escaped before links are added, so notes can never inject HTML.
 - **Hashtags**: Clicking a `#hashtag` asks relays for notes with that tag (NIP-12 `#t` filter) and filters the feed to notes whose text or NIP-24 `t` tags contain it. `Esc` or `T` clears the hashtag filter.
+- **User timelines**: Press `U` or click **User timeline** to fetch and show only the selected note author's notes from relays.
+- **Replies**: Press `Shift+R` or click **Reply** to reply to the selected note. Replies carry NIP-10 `e` thread tags (`root`/`reply`), a `p` tag for the author, and any `p` tags from the note being replied to.
 - **Encrypted notes**: NIP-04 kind 4 direct messages and NIP-17/NIP-59 gift-wrapped kind 14/15 messages are decrypted for the current identity and shown with an **Encrypted** badge; unreadable messages show a locked notice. Only ciphertext is written to the cache.
 - **Write** a note, publish it to your relays, and see the relay's `OK` or the rejection message in the window. A note that isn't accepted stays in the editor.
 - **Identity**: generate a new key or import an `nsec`, `npub`, hex key, or `nprofile`. An `npub` gives a read-only identity. The secret key is stored only on this computer, in a file only you can read, and is never sent anywhere except as part of the signatures you publish.
 - **Follow** authors from the selected note (NIP-02 contact list), and switch between your feed and the public timeline.
 - **Relays**: manage the list in the window; Qtnostr reconnects with backoff and shows each relay's state.
-- **Protocol**: NIP-01 events, kind 0 profiles, kind 1 notes, kind 3 contact lists, NIP-04 encrypted DMs, NIP-17/NIP-44/NIP-59 private messages, NIP-92 media metadata, NIP-19 `npub`/`nsec`/`note`/`nevent`/`nprofile`, NIP-21 `nostr:` references and NIP-27 inline mentions, NIP-12 generic tag queries and NIP-24 tags, and NIP-20 command results. Signing is BIP-340 Schnorr over secp256k1, implemented in the app; symmetric encryption uses OpenSSL's AES-256-CBC and ChaCha20 with Qt's HMAC-SHA256. WebSockets run over Qt Network's `QSslSocket`, so QtWebSockets isn't needed either.
+- **Protocol**: NIP-01 events, kind 0 profiles, kind 1 notes, kind 3 contact lists, NIP-04 encrypted DMs, NIP-17/NIP-44/NIP-59 private messages, NIP-92 media metadata, NIP-19 `npub`/`nsec`/`note`/`nevent`/`nprofile`, NIP-21 `nostr:` references and NIP-27 inline mentions, NIP-10 reply threads, NIP-12 generic tag queries and NIP-24 tags, and NIP-20 command results. Signing is BIP-340 Schnorr over secp256k1, implemented in the app; symmetric encryption uses OpenSSL's AES-256-CBC and ChaCha20 with Qt's HMAC-SHA256. WebSockets run over Qt Network's `QSslSocket`, so QtWebSockets isn't needed either.
 - **Omarchy**: follows the live theme, its `shell.toml` type scale, and language, including right-to-left layouts. The frameless monochrome window has a 2 px accent outline, a draggable header, and a bottom-right resize grip; the window and dialogs are keyboard-first.
 
 ## Build and install
@@ -36,12 +38,14 @@ Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6
 | `Home` / `End` | Jump to the first or last note |
 | `Return` | Read the selected note full screen, or go back |
 | `F` | Follow or unfollow the author |
-| `T` | Switch between your feed and the public timeline (also leaves a hashtag) |
+| `T` | Switch between your feed and the public timeline (also leaves a filter) |
+| `U` | View the selected note's author timeline |
+| `Shift+R` | Reply to the selected note |
 | `C` | Copy the selected note's text |
 | `R` | Manage relays |
 | `I` | Identity and keys |
 | `Ctrl+Return` | Publish the note from the editor |
-| `Esc` | Close a dialog, dismiss an error, clear a hashtag, or leave full-screen reading |
+| `Esc` | Close a dialog, dismiss an error, clear a filter, or leave full-screen reading |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit (asks first while a note is publishing) |
 

@@ -43,6 +43,9 @@ class Backend : public QObject {
     Q_PROPERTY(bool publishing READ publishing NOTIFY publishingChanged)
     Q_PROPERTY(bool publicMode READ publicMode NOTIFY modeChanged)
     Q_PROPERTY(QString hashtagFilter READ hashtagFilter NOTIFY hashtagChanged)
+    Q_PROPERTY(QString timelinePubkey READ timelinePubkey NOTIFY timelineChanged)
+    Q_PROPERTY(QString timelineAuthor READ timelineAuthor NOTIFY timelineChanged)
+    Q_PROPERTY(QVariantMap replyTarget READ replyTarget NOTIFY replyTargetChanged)
 
 public:
     explicit Backend(const QString &configDirectory = {}, const QString &stateDirectory = {},
@@ -74,6 +77,9 @@ public:
     bool publishing() const { return m_publishing; }
     bool publicMode() const { return m_publicMode; }
     QString hashtagFilter() const { return m_hashtagFilter; }
+    QString timelinePubkey() const { return m_timelinePubkey; }
+    QString timelineAuthor() const;
+    QVariantMap replyTarget() const;
 
     Q_INVOKABLE bool generateIdentity();
     Q_INVOKABLE bool importIdentity(const QString &text);
@@ -92,6 +98,10 @@ public:
     Q_INVOKABLE void openNostrUri(const QString &uri);
     Q_INVOKABLE void openHashtag(const QString &tag);
     Q_INVOKABLE void clearHashtag();
+    Q_INVOKABLE void viewUserTimeline(const QString &pubkey);
+    Q_INVOKABLE void clearUserTimeline();
+    Q_INVOKABLE bool startReply();
+    Q_INVOKABLE void cancelReply();
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE bool isFollowing(const QString &pubkey) const;
@@ -115,6 +125,8 @@ signals:
     void publishingChanged();
     void modeChanged();
     void hashtagChanged();
+    void timelineChanged();
+    void replyTargetChanged();
     void publishFinished(bool ok, const QString &error);
     void followFinished(bool ok, const QString &error);
 
@@ -162,6 +174,7 @@ private:
     void subscribeIdentity();
     void subscribePublic();
     void subscribeHashtag();
+    void subscribeUserTimeline();
     void replaceSubscription(QString &slot, const QString &id, const QJsonObject &filter);
     void scheduleMetadataRequest();
     void requestUnknownProfiles();
@@ -231,6 +244,11 @@ private:
     bool m_loading = false;
     bool m_publicMode = false;
     QString m_hashtagFilter;
+    QString m_timelinePubkey;
+    QString m_replyToId;
+    QString m_replyToPubkey;
+    QString m_replyToPreview;
+    QList<QStringList> m_replyTags;
     bool m_started = false;
     bool m_stateDirty = false;
     bool m_batchingEvents = false;

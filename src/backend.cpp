@@ -42,6 +42,7 @@ constexpr int kPrivateFileKind = 15;
 constexpr int kGiftWrapKind = 1059;
 constexpr int kPublicFeedLimit = 100;
 constexpr int kHashtagFeedLimit = 200;
+constexpr int kUserFeedLimit = 100;
 constexpr int kContactFetchLimit = 5;
 constexpr int kPrivateFeedLimit = 100;
 constexpr int kSentDmLimit = 50;
@@ -1192,6 +1193,11 @@ void Backend::logout() {
     m_hashtagFilter.clear();
     if (hadHashtag)
         emit hashtagChanged();
+    const bool hadTimeline = !m_timelinePubkey.isEmpty();
+    m_timelinePubkey.clear();
+    if (hadTimeline)
+        emit timelineChanged();
+    cancelReply();
     m_follows.clear();
     m_contactTags.clear();
     m_contactContent.clear();
@@ -1230,24 +1236,32 @@ void Backend::browsePublic() {
     m_publicMode = true;
     const bool hadHashtag = !m_hashtagFilter.isEmpty();
     m_hashtagFilter.clear();
+    const bool hadTimeline = !m_timelinePubkey.isEmpty();
+    m_timelinePubkey.clear();
     emit modeChanged();
     if (hadHashtag)
         emit hashtagChanged();
+    if (hadTimeline)
+        emit timelineChanged();
     rebuildFeed();
     if (m_started)
         subscribePublic();
 }
 
 void Backend::leavePublic() {
-    if (!m_publicMode && m_hashtagFilter.isEmpty())
+    if (!m_publicMode && m_hashtagFilter.isEmpty() && m_timelinePubkey.isEmpty())
         return;
     cancelPendingOperations();
     m_publicMode = false;
     const bool hadHashtag = !m_hashtagFilter.isEmpty();
     m_hashtagFilter.clear();
+    const bool hadTimeline = !m_timelinePubkey.isEmpty();
+    m_timelinePubkey.clear();
     emit modeChanged();
     if (hadHashtag)
         emit hashtagChanged();
+    if (hadTimeline)
+        emit timelineChanged();
     rebuildFeed();
     if (m_started) {
         if (hasIdentity())
@@ -1306,6 +1320,10 @@ void Backend::subscribePublic() {
         subscribeHashtag();
         return;
     }
+    if (!m_timelinePubkey.isEmpty()) {
+        subscribeUserTimeline();
+        return;
+    }
     ++m_subSerial;
     QJsonObject filter;
     QJsonArray authors;
@@ -1339,6 +1357,21 @@ void Backend::subscribeHashtag() {
     m_loadingTimer.start();
 }
 
+void Backend::subscribeUserTimeline() {
+    if (m_timelinePubkey.isEmpty()) {
+        subscribePublic();
+        return;
+    }
+    ++m_subSerial;
+    QJsonObject filter;
+    filter.insert(QStringLiteral("authors"), QJsonArray{m_timelinePubkey});
+    filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind});
+    filter.insert(QStringLiteral("limit"), kUserFeedLimit);
+    replaceSubscription(m_feedSubId, QStringLiteral("user-%1").arg(m_subSerial), filter);
+    setLoading(true);
+    m_loadingTimer.start();
+}
+
 void Backend::scheduleMetadataRequest() {
     m_metaTimer.start();
 }
@@ -1352,6 +1385,7 @@ void Backend::requestUnknownProfiles() {
         requested.insert(pubkey);
         authors.append(pubkey);
     };
+    addAuthor(m_timelinePubkey);
     for (const QVariant &value : m_notes) {
         const QVariantMap note = value.toMap();
         addAuthor(note.value(QStringLiteral("pubkey")).toString());
@@ -1506,7 +1540,11 @@ void Backend::openHashtag(const QString &tag) {
     const QString normalized = normalizeHashtag(tag);
     if (normalized.isEmpty() || normalized == m_hashtagFilter)
         return;
+    const bool hadTimeline = !m_timelinePubkey.isEmpty();
+    m_timelinePubkey.clear();
     m_hashtagFilter = normalized;
+    if (hadTimeline)
+        emit timelineChanged();
     emit hashtagChanged();
     rebuildFeed();
     if (m_started)
@@ -1521,6 +1559,140 @@ void Backend::clearHashtag() {
     rebuildFeed();
     if (m_started)
         subscribePublic();
+}
+
+QString Backend::timelineAuthor() const {
+    if (m_timelinePubkey.isEmpty())
+        return QString();
+    const QString name = profileName(m_timelinePubkey);
+    return name.isEmpty() ? shortNpubFor(m_timelinePubkey) : name;
+}
+
+void Backend::viewUserTimeline(const QString &pubkey) {
+    const QString wanted = pubkey.trimmed().toLower();
+    if (wanted.isEmpty() || !nostr::isValidPubkey(wanted) || wanted == m_timelinePubkey)
+        return;
+    const bool hadHashtag = !m_hashtagFilter.isEmpty();
+    m_hashtagFilter.clear();
+    m_timelinePubkey = wanted;
+    if (hadHashtag)
+        emit hashtagChanged();
+    emit timelineChanged();
+    rebuildFeed();
+    scheduleMetadataRequest();
+    if (m_started)
+        subscribeUserTimeline();
+}
+
+void Backend::clearUserTimeline() {
+    if (m_timelinePubkey.isEmpty())
+        return;
+    m_timelinePubkey.clear();
+    emit timelineChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribePublic();
+}
+
+QVariantMap Backend::replyTarget() const {
+    if (m_replyToId.isEmpty())
+        return {};
+    QVariantMap map;
+    map.insert(QStringLiteral("id"), m_replyToId);
+    map.insert(QStringLiteral("pubkey"), m_replyToPubkey);
+    const QString name = profileName(m_replyToPubkey);
+    map.insert(QStringLiteral("author"), name.isEmpty() ? shortNpubFor(m_replyToPubkey) : name);
+    map.insert(QStringLiteral("preview"), m_replyToPreview);
+    return map;
+}
+
+bool Backend::startReply() {
+    if (!canPublish()) {
+        setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
+                            : tr("Create or import an identity first."));
+        return false;
+    }
+    const QVariantMap note = selectedNote();
+    if (note.isEmpty() || note.value(QStringLiteral("encrypted")).toBool()
+        || note.value(QStringLiteral("locked")).toBool())
+        return false;
+    const QString id = note.value(QStringLiteral("id")).toString();
+    const QString pubkey = note.value(QStringLiteral("pubkey")).toString().toLower();
+    if (id.isEmpty() || pubkey.isEmpty())
+        return false;
+
+    const auto eventIt = m_events.constFind(id);
+    QString rootId;
+    QString rootPubkey;
+    QString firstEId;
+    QString firstEPubkey;
+    if (eventIt != m_events.constEnd() && eventIt->kind == kNoteKind) {
+        for (const QStringList &tag : eventIt->tags) {
+            if (tag.size() < 2 || tag.first() != QLatin1String("e"))
+                continue;
+            const QString marker = tag.size() >= 4 ? tag.at(3) : QString();
+            const QString tagPubkey = tag.size() >= 5 ? tag.at(4).toLower() : QString();
+            if (firstEId.isEmpty()) {
+                firstEId = tag.at(1).toLower();
+                firstEPubkey = tagPubkey;
+            }
+            if (marker == QLatin1String("root") && rootId.isEmpty()) {
+                rootId = tag.at(1).toLower();
+                rootPubkey = tagPubkey;
+            }
+        }
+    }
+    if (rootId.isEmpty()) {
+        rootId = firstEId;
+        rootPubkey = firstEPubkey;
+    }
+
+    QList<QStringList> tags;
+    const auto eTag = [](const QString &eventId, const QString &marker, const QString &author) {
+        QStringList tag{QStringLiteral("e"), eventId, QString(), marker};
+        if (!author.isEmpty())
+            tag << author;
+        return tag;
+    };
+    if (!rootId.isEmpty()) {
+        tags << eTag(rootId, QStringLiteral("root"), rootPubkey);
+        if (id != rootId)
+            tags << eTag(id, QStringLiteral("reply"), pubkey);
+    } else {
+        tags << eTag(id, QStringLiteral("root"), pubkey);
+    }
+
+    QSet<QString> mentioned;
+    mentioned.insert(pubkey);
+    tags << QStringList{QStringLiteral("p"), pubkey};
+    if (eventIt != m_events.constEnd() && eventIt->kind == kNoteKind) {
+        for (const QStringList &tag : eventIt->tags) {
+            if (tag.size() < 2 || tag.first() != QLatin1String("p"))
+                continue;
+            const QString key = tag.at(1).toLower();
+            if (key.isEmpty() || mentioned.contains(key))
+                continue;
+            mentioned.insert(key);
+            tags << QStringList{QStringLiteral("p"), key};
+        }
+    }
+
+    m_replyToId = id;
+    m_replyToPubkey = pubkey;
+    m_replyToPreview = previewText(note.value(QStringLiteral("preview")).toString(), 180);
+    m_replyTags = tags;
+    emit replyTargetChanged();
+    return true;
+}
+
+void Backend::cancelReply() {
+    if (m_replyToId.isEmpty() && m_replyToPubkey.isEmpty() && m_replyTags.isEmpty())
+        return;
+    m_replyToId.clear();
+    m_replyToPubkey.clear();
+    m_replyToPreview.clear();
+    m_replyTags.clear();
+    emit replyTargetChanged();
 }
 
 void Backend::scheduleLinkPreviewRequest() {
@@ -1748,6 +1920,10 @@ void Backend::ingestProfile(const nostr::Event &event) {
     scheduleStateSave();
     if (event.pubkey == m_pubkey)
         emit identityChanged();
+    if (event.pubkey == m_timelinePubkey)
+        emit timelineChanged();
+    if (event.pubkey == m_replyToPubkey)
+        emit replyTargetChanged();
     rebuildFeed();
 }
 
@@ -1928,6 +2104,8 @@ Backend::PrivateNote Backend::decryptPrivateNote(const nostr::Event &event) cons
 bool Backend::includeInFeed(const nostr::Event &event) const {
     if (!m_hashtagFilter.isEmpty())
         return event.kind == kNoteKind && eventHasHashtag(event.tags, event.content, m_hashtagFilter);
+    if (!m_timelinePubkey.isEmpty())
+        return event.kind == kNoteKind && event.pubkey.toLower() == m_timelinePubkey;
     if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
         if (m_publicMode || m_pubkey.isEmpty())
             return false;
@@ -2070,7 +2248,7 @@ void Backend::rebuildFeed() {
     for (const nostr::Event &event : std::as_const(m_events)) {
         qint64 order = event.createdAt;
         if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
-            if (!m_hashtagFilter.isEmpty() || m_publicMode || m_pubkey.isEmpty())
+            if (!m_hashtagFilter.isEmpty() || !m_timelinePubkey.isEmpty() || m_publicMode || m_pubkey.isEmpty())
                 continue;
             const PrivateNote privateNote = decryptPrivateNote(event);
             if (!privateNote.involved)
@@ -2231,7 +2409,7 @@ bool Backend::publishNote(const QString &content) {
         setError(tr("No relays are connected. Check your connection and try again."));
         return false;
     }
-    const nostr::Event event = nostr::Event::createSigned(kNoteKind, body, {}, m_secret);
+    const nostr::Event event = nostr::Event::createSigned(kNoteKind, body, m_replyTags, m_secret);
     if (event.id.isEmpty()) {
         setError(tr("Could not sign the note."));
         return false;
@@ -2289,6 +2467,7 @@ void Backend::finishPublish(bool ok, const QString &message) {
     QString error;
     if (ok) {
         inflatePublishedNote();
+        cancelReply();
         setFlash(Flash::Published);
     } else {
         error = message.isEmpty() ? tr("The relays did not accept the note.") : message;

@@ -160,6 +160,15 @@ ApplicationWindow {
         composeDialog.open()
     }
 
+    function openReply() {
+        if (!backend.canPublish) {
+            openIdentity()
+            return
+        }
+        if (backend.startReply())
+            composeDialog.open()
+    }
+
     function openIdentity() {
         backend.clearError()
         identityDialog.open()
@@ -189,9 +198,11 @@ ApplicationWindow {
     Shortcut { sequence: "End"; enabled: win.singleKeys; onActivated: backend.selectIndex(backend.noteCount - 1) }
     Shortcut { sequence: "Return"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: win.mode = win.mode === 0 ? 1 : 0 }
     Shortcut { sequence: "Escape"; enabled: !win.anyDialog && !help.opened && win.mode === 1; onActivated: win.mode = 0 }
-    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else backend.clearError() } }
+    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.timelinePubkey !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else if (backend.timelinePubkey !== "") backend.clearUserTimeline(); else backend.clearError() } }
     Shortcut { sequence: "F"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.toggleFollow() }
-    Shortcut { sequence: "T"; enabled: win.singleKeys && backend.hasIdentity; onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
+    Shortcut { sequence: "T"; enabled: win.singleKeys && (backend.hasIdentity || backend.timelinePubkey !== ""); onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
+    Shortcut { sequence: "U"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: backend.viewUserTimeline(win.selected.pubkey || "") }
+    Shortcut { sequence: "Shift+R"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: win.openReply() }
     Shortcut { sequence: "R"; enabled: win.singleKeys; onActivated: win.openRelays() }
     Shortcut { sequence: "I"; enabled: win.singleKeys; onActivated: win.openIdentity() }
     Shortcut { sequence: "C"; enabled: win.singleKeys && backend.noteCount > 0 && !win.selected.locked; onActivated: backend.copyText(win.selected.content || "") }
@@ -221,6 +232,10 @@ ApplicationWindow {
         }
         function onHashtagChanged() {
             if (backend.hashtagFilter !== "")
+                win.mode = 0
+        }
+        function onTimelineChanged() {
+            if (backend.timelinePubkey !== "")
                 win.mode = 0
         }
     }
@@ -274,6 +289,7 @@ ApplicationWindow {
                             font.pixelSize: win.fontSize("body-small", 11)
                             font.bold: true
                             text: backend.hashtagFilter !== "" ? "#" + backend.hashtagFilter
+                                  : backend.timelinePubkey !== "" ? "@" + backend.timelineAuthor
                                   : backend.publicMode || !backend.hasIdentity ? qsTr("Public timeline") : qsTr("Following")
                             color: win.fg
                         }
@@ -659,6 +675,22 @@ ApplicationWindow {
                                             focusPolicy: Qt.NoFocus
                                             onClicked: backend.copyText(win.selected.content || "")
                                         }
+                                        PanelButton {
+                                            id: replyButton
+                                            objectName: "replyButton"
+                                            visible: (win.selected.id || "") !== "" && win.selected.encrypted !== true && win.selected.locked !== true
+                                            text: qsTr("Reply")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: win.openReply()
+                                        }
+                                        PanelButton {
+                                            id: userTimelineButton
+                                            objectName: "userTimelineButton"
+                                            visible: (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true
+                                            text: qsTr("User timeline")
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: backend.viewUserTimeline(win.selected.pubkey || "")
+                                        }
                                     }
 
                                     Item { Layout.fillHeight: true }
@@ -894,6 +926,8 @@ ApplicationWindow {
         onRejected: {
             if (win.composeDirty)
                 discardDialog.open()
+            else
+                backend.cancelReply()
         }
 
         function tryPublish() {
@@ -932,9 +966,28 @@ ApplicationWindow {
 
                 PlainLabel {
                     Layout.fillWidth: true
-                    text: qsTr("New note")
+                    text: backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
+                          ? qsTr("Reply") : qsTr("New note")
                     font.pixelSize: win.fontSize("heading", 18)
                     font.bold: true
+                }
+
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
+                    text: visible ? qsTr("Reply to %1").arg(backend.replyTarget.author || "") : ""
+                    color: win.accentColor
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    visible: backend.replyTarget.id !== undefined && backend.replyTarget.id !== ""
+                    text: backend.replyTarget.preview || ""
+                    color: win.muted
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    font.pixelSize: win.fontSize("body", 12)
                 }
 
                 TextArea {
@@ -1085,6 +1138,7 @@ ApplicationWindow {
                         focusPolicy: Qt.TabFocus
                         onClicked: {
                             composeField.text = ""
+                            backend.cancelReply()
                             discardDialog.accept()
                         }
                     }
@@ -1723,11 +1777,13 @@ ApplicationWindow {
                         { keys: "Return", action: qsTr("Read the selected note full screen") },
                         { keys: "F", action: qsTr("Follow or unfollow the author") },
                         { keys: "T", action: qsTr("Switch between your feed and the public timeline") },
+                        { keys: "U", action: qsTr("View the selected note's author timeline") },
+                        { keys: "Shift+R", action: qsTr("Reply to the selected note") },
                         { keys: "C", action: qsTr("Copy the selected note's text") },
                         { keys: "R", action: qsTr("Manage relays") },
                         { keys: "I", action: qsTr("Identity and keys") },
                         { keys: "Ctrl+Return", action: qsTr("Publish the note from the editor") },
-                        { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, clear a hashtag, or leave full-screen reading") },
+                        { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, clear a filter, or leave full-screen reading") },
                         { keys: "#tag", action: qsTr("Show all notes with that hashtag") },
                         { keys: "?", action: qsTr("Show or hide the shortcuts") },
                         { keys: "Q", action: qsTr("Quit") }
