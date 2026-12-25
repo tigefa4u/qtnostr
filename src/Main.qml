@@ -1,6 +1,7 @@
 import QtQuick
 import QtQml
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import "Theme.js" as Theme
 
@@ -307,11 +308,26 @@ ApplicationWindow {
             if (ok && composeDialog.opened) {
                 composeField.text = ""
                 composeSubject.text = ""
+                composeDialog.composeAttachments = []
                 composeDialog.sensitive = false
                 composeDialog.protectedEvent = false
                 win.composeTarget = ""
                 composeDialog.close()
             }
+        }
+        function onUploadFinished(attachment, error) {
+            if (error !== "")
+                return
+            var url = attachment && attachment.url ? attachment.url : ""
+            if (url === "")
+                return
+            composeDialog.composeAttachments =
+                composeDialog.composeAttachments.concat([attachment])
+            var text = composeField.text
+            if (text.length > 0 && !/\s$/.test(text))
+                text += "\n"
+            composeField.text = text + url
+            composeField.cursorPosition = composeField.text.length
         }
         function onProfileUpdated(pubkey) {
             if (profileDialog.opened && profileDialog.pubkey !== ""
@@ -1494,6 +1510,14 @@ ApplicationWindow {
         }
     }
 
+    FileDialog {
+        id: uploadFileDialog
+        objectName: "uploadFileDialog"
+        title: qsTr("Choose a file")
+        fileMode: FileDialog.OpenFile
+        onAccepted: backend.uploadFile(selectedFile)
+    }
+
     Dialog {
         id: composeDialog
         objectName: "composeDialog"
@@ -1501,11 +1525,12 @@ ApplicationWindow {
         modal: true
         focus: true
         padding: win.dialogPadding
-        closePolicy: backend.publishing ? Popup.NoAutoClose : Popup.CloseOnEscape
+        closePolicy: backend.publishing || backend.uploading ? Popup.NoAutoClose : Popup.CloseOnEscape
         property real customEditorWidth: -1
         property real customEditorHeight: -1
         property bool sensitive: false
         property bool protectedEvent: false
+        property var composeAttachments: []
         readonly property bool isComment: backend.commentTarget.id !== undefined && backend.commentTarget.id !== ""
         readonly property real minimumEditorWidth: Math.min(Math.round(320 * win.layoutScale), win.dialogMaxWidth)
         readonly property real minimumEditorHeight: Math.round(110 * win.layoutScale)
@@ -1537,7 +1562,7 @@ ApplicationWindow {
         }
 
         function tryPublish() {
-            if (backend.publishing || !win.composeDirty)
+            if (backend.publishing || backend.uploading || !win.composeDirty)
                 return
             if (win.composeTarget !== "") {
                 if (backend.sendMessage(win.composeTarget, composeField.text, composeSubject.text, ""))
@@ -1545,7 +1570,8 @@ ApplicationWindow {
                 composeDialog.close()
                 return
             }
-            backend.publishNote(composeField.text, composeSubject.text, sensitive, protectedEvent)
+            backend.publishNote(composeField.text, composeSubject.text, sensitive, protectedEvent,
+                                composeAttachments)
         }
 
         Flickable {
@@ -1631,7 +1657,7 @@ ApplicationWindow {
                     color: win.fg
                     font.pixelSize: win.fontSize("body", 13)
                     selectByMouse: true
-                    readOnly: backend.publishing
+                    readOnly: backend.publishing || backend.uploading
                 }
 
                 Item {
@@ -1651,7 +1677,7 @@ ApplicationWindow {
                         font.pixelSize: win.fontSize("title", 15)
                         wrapMode: TextEdit.Wrap
                         selectByMouse: true
-                        readOnly: backend.publishing
+                        readOnly: backend.publishing || backend.uploading
                         background: Rectangle {
                             color: win.panel
                             border.width: 1
@@ -1730,6 +1756,19 @@ ApplicationWindow {
                 }
 
                 PlainLabel {
+                    objectName: "composeUploadStatus"
+                    Layout.fillWidth: true
+                    visible: backend.uploading
+                    text: {
+                        var percent = Math.round(backend.uploadProgress * 100)
+                        return percent > 0 ? qsTr("Uploading…") + " " + percent + "%"
+                                           : qsTr("Uploading…")
+                    }
+                    color: win.accentColor
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                PlainLabel {
                     id: composeError
                     objectName: "composeError"
                     Layout.fillWidth: true
@@ -1759,8 +1798,17 @@ ApplicationWindow {
                         text: composeDialog.protectedEvent ? qsTr("Protected") : qsTr("Mark protected")
                         highlighted: composeDialog.protectedEvent
                         focusPolicy: Qt.NoFocus
-                        enabled: !backend.publishing
+                        enabled: !backend.publishing && !backend.uploading
                         onClicked: composeDialog.protectedEvent = !composeDialog.protectedEvent
+                    }
+                    PanelButton {
+                        id: uploadButton
+                        objectName: "uploadButton"
+                        visible: win.composeTarget === ""
+                        text: backend.uploading ? qsTr("Uploading…") : qsTr("Upload file")
+                        focusPolicy: Qt.NoFocus
+                        enabled: !backend.publishing && !backend.uploading
+                        onClicked: uploadFileDialog.open()
                     }
                 }
 
@@ -1774,7 +1822,7 @@ ApplicationWindow {
                         id: cancelComposeButton
                         objectName: "cancelComposeButton"
                         text: qsTr("Cancel")
-                        enabled: !backend.publishing
+                        enabled: !backend.publishing && !backend.uploading
                         focusPolicy: Qt.NoFocus
                         onClicked: composeDialog.reject()
                     }
@@ -1783,7 +1831,7 @@ ApplicationWindow {
                         objectName: "publishButton"
                         text: backend.publishing ? qsTr("Publishing…") : qsTr("Publish")
                         highlighted: true
-                        enabled: !backend.publishing && win.composeDirty
+                        enabled: !backend.publishing && !backend.uploading && win.composeDirty
                         focusPolicy: Qt.NoFocus
                         onClicked: composeDialog.tryPublish()
                     }
@@ -1871,6 +1919,7 @@ ApplicationWindow {
                         onClicked: {
                             composeField.text = ""
                             composeSubject.text = ""
+                            composeDialog.composeAttachments = []
                             composeDialog.protectedEvent = false
                             backend.cancelReply()
                             backend.cancelComment()

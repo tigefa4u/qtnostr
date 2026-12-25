@@ -1,6 +1,7 @@
 #include "backend.h"
 
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
@@ -11,6 +12,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMimeDatabase>
+#include <QMimeType>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QRandomGenerator>
@@ -57,6 +60,7 @@ constexpr int kReportKind = 1984;
 constexpr int kHighlightKind = 9802;
 constexpr int kMuteListKind = 10000;
 constexpr int kBookmarkListKind = 10003;
+constexpr int kBlossomListKind = 10063;
 constexpr int kProfileBadgesKind = 10008;
 constexpr int kLongFormKind = 30023;
 constexpr int kEmojiKind = 30030;
@@ -68,6 +72,7 @@ constexpr int kAddressableShortVideoKind = 34236;
 constexpr int kRelayListKind = 10002;
 constexpr int kDmInboxKind = 10050;
 constexpr int kAuthKind = 22242;
+constexpr int kBlossomAuthKind = 24242;
 constexpr int kAddressableKindMin = 30000;
 constexpr int kAddressableKindMax = 40000;
 constexpr int kPublicFeedLimit = 100;
@@ -85,6 +90,8 @@ constexpr int kMaxCustomEmoji = 400;
 constexpr int kEventsPerFlush = 50;
 constexpr int kLinkPreviewTimeoutMs = 8000;
 constexpr qsizetype kMaxLinkPreviewBytes = 2 * 1024 * 1024;
+constexpr qint64 kMaxUploadBytes = 100 * 1024 * 1024;
+constexpr int kUploadAuthLifetimeSeconds = 300;
 constexpr int kPublishTimeoutMs = 12000;
 constexpr int kContactTimeoutMs = 12000;
 constexpr int kLoadingTimeoutMs = 15000;
@@ -94,6 +101,8 @@ const QStringList kDefaultRelays{
     QStringLiteral("wss://nos.lol"),
     QStringLiteral("wss://relay.primal.net"),
 };
+
+const QString kDefaultBlossomServer = QStringLiteral("https://blossom.primal.net");
 
 QString statePath(const QString &directory, const QString &name) {
     return directory + QLatin1Char('/') + name;
@@ -968,6 +977,7 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
 
 Backend::~Backend() {
     flushState();
+    cancelUpload();
     for (QNetworkReply *reply : std::as_const(m_linkReplies)) {
         if (!reply)
             continue;
@@ -1542,7 +1552,8 @@ void Backend::subscribeIdentity() {
     QJsonObject filter;
     filter.insert(QStringLiteral("authors"), QJsonArray{m_pubkey});
     filter.insert(QStringLiteral("kinds"),
-                  QJsonArray{kContactsKind, kProfileKind, kMuteListKind, kBookmarkListKind});
+                  QJsonArray{kContactsKind, kProfileKind, kMuteListKind, kBookmarkListKind,
+                             kBlossomListKind});
     filter.insert(QStringLiteral("limit"), kContactFetchLimit);
     replaceSubscription(m_identitySubId, QStringLiteral("identity-%1").arg(m_subSerial), filter);
     QJsonObject dmInbox;
@@ -2317,6 +2328,8 @@ void Backend::handleEventObject(const QJsonObject &object) {
         ingestDmInbox(event);
     else if (event.kind == kMuteListKind || event.kind == kBookmarkListKind)
         ingestList(event);
+    else if (event.kind == kBlossomListKind)
+        ingestBlossomServers(event);
     else if (event.kind == kBadgeDefinitionKind)
         ingestBadgeDefinition(event);
     else if (event.kind == kBadgeAwardKind)
@@ -3102,6 +3115,29 @@ void Backend::addComposeTags(const QString &content, QList<QStringList> *tags) c
     }
 }
 
+void Backend::addAttachmentTags(const QString &content, const QVariantList &attachments,
+                                QList<QStringList> *tags) const {
+    QSet<QString> seen;
+    for (const QVariant &value : attachments) {
+        const QVariantMap attachment = value.toMap();
+        const QString url = attachment.value(QStringLiteral("url")).toString().trimmed();
+        if (url.isEmpty() || !content.contains(url) || seen.contains(url))
+            continue;
+        seen.insert(url);
+        QStringList tag{QStringLiteral("imeta"), QStringLiteral("url ") + url};
+        const QString mime = attachment.value(QStringLiteral("mime")).toString().trimmed();
+        if (!mime.isEmpty())
+            tag << QStringLiteral("m ") + mime;
+        const QString sha256 = attachment.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+        if (!sha256.isEmpty())
+            tag << QStringLiteral("x ") + sha256;
+        const qint64 size = static_cast<qint64>(attachment.value(QStringLiteral("size")).toDouble());
+        if (size > 0)
+            tag << QStringLiteral("size ") + QString::number(size);
+        tags->append(tag);
+    }
+}
+
 void Backend::sendRelayAuth(const QString &url, const QString &challenge) {
     if (url.isEmpty() || challenge.isEmpty() || m_secret.isEmpty())
         return;
@@ -3277,7 +3313,7 @@ bool Backend::sendMessage(const QString &pubkey, const QString &text, const QStr
 }
 
 bool Backend::publishNote(const QString &content, const QString &subject, bool sensitive,
-                          bool protectedEvent) {
+                          bool protectedEvent, const QVariantList &attachments) {
     const QString body = content.trimmed();
     if (body.isEmpty()) {
         setError(tr("Nothing to publish yet."));
@@ -3286,6 +3322,10 @@ bool Backend::publishNote(const QString &content, const QString &subject, bool s
     if (!canPublish()) {
         setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
                             : tr("Create or import an identity first."));
+        return false;
+    }
+    if (m_uploading) {
+        setError(tr("Wait for the upload to finish."));
         return false;
     }
     if (connectedRelays() == 0) {
@@ -3301,6 +3341,7 @@ bool Backend::publishNote(const QString &content, const QString &subject, bool s
     if (protectedEvent)
         tags << QStringList{QStringLiteral("-")};
     addComposeTags(body, &tags);
+    addAttachmentTags(body, attachments, &tags);
     const int kind = comment ? kCommentKind : kNoteKind;
     const nostr::Event event = nostr::Event::createSigned(kind, body, tags, m_secret);
     if (event.id.isEmpty()) {
@@ -3317,6 +3358,196 @@ bool Backend::publishNote(const QString &content, const QString &subject, bool s
     m_pendingNoteRejects = 0;
     m_pendingNoteRejectError.clear();
     m_publishTimer.start();
+    return true;
+}
+
+void Backend::cancelUpload() {
+    if (m_uploadReply) {
+        QNetworkReply *reply = m_uploadReply;
+        m_uploadReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (m_uploading || !qFuzzyIsNull(m_uploadProgress)) {
+        m_uploading = false;
+        m_uploadProgress = 0;
+        emit uploadingChanged();
+        emit uploadProgressChanged();
+    }
+}
+
+bool Backend::uploadFile(const QString &fileUrl) {
+    if (m_uploading) {
+        setError(tr("Another upload is already running."));
+        return false;
+    }
+    if (!canPublish()) {
+        setError(readOnly() ? tr("This is a read-only identity. Import an nsec key to publish.")
+                            : tr("Create or import an identity first."));
+        return false;
+    }
+    QString localPath;
+    const QString trimmed = fileUrl.trimmed();
+    if (trimmed.startsWith(QLatin1String("file:"), Qt::CaseInsensitive)) {
+        const QUrl url(trimmed);
+        if (url.isLocalFile())
+            localPath = url.toLocalFile();
+    } else {
+        localPath = trimmed;
+    }
+    if (localPath.isEmpty()) {
+        setError(tr("Choose a file to upload."));
+        return false;
+    }
+    const QFileInfo info(localPath);
+    if (!info.exists() || !info.isFile()) {
+        setError(tr("Choose a file to upload."));
+        return false;
+    }
+    if (info.size() <= 0) {
+        setError(tr("The file is empty."));
+        return false;
+    }
+    if (info.size() > kMaxUploadBytes) {
+        setError(tr("That file is too large to upload."));
+        return false;
+    }
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        setError(tr("Couldn't read the file."));
+        return false;
+    }
+    const QByteArray bytes = file.readAll();
+    if (bytes.isEmpty() || bytes.size() > kMaxUploadBytes) {
+        setError(bytes.isEmpty() ? tr("Couldn't read the file.")
+                                 : tr("That file is too large to upload."));
+        return false;
+    }
+    const qint64 size = bytes.size();
+    const QString sha256 =
+        QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    const QMimeDatabase mimeDatabase;
+    const QMimeType mimeType = mimeDatabase.mimeTypeForFileNameAndData(info.fileName(), bytes);
+    const QString mimeName = mimeType.isValid() && !mimeType.name().isEmpty()
+                                 ? mimeType.name()
+                                 : QStringLiteral("application/octet-stream");
+
+    const QString server =
+        m_blossomServers.isEmpty() ? kDefaultBlossomServer : m_blossomServers.first();
+    QUrl target(server);
+    if (!isHttpUrl(target.toString())) {
+        setError(tr("The upload server address is not valid."));
+        return false;
+    }
+    QString path = target.path();
+    while (path.endsWith(QLatin1Char('/')))
+        path.chop(1);
+    target.setPath(path + QStringLiteral("/upload"));
+    target.setQuery(QString());
+    target.setFragment(QString());
+
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QList<QStringList> authTags;
+    authTags << QStringList{QStringLiteral("t"), QStringLiteral("upload")};
+    authTags << QStringList{QStringLiteral("x"), sha256};
+    authTags << QStringList{QStringLiteral("expiration"),
+                           QString::number(now + kUploadAuthLifetimeSeconds)};
+    QString authServer = target.host();
+    if (target.port() != -1)
+        authServer += QLatin1Char(':') + QString::number(target.port());
+    authTags << QStringList{QStringLiteral("server"), authServer};
+    const nostr::Event authEvent = nostr::Event::createSigned(
+        kBlossomAuthKind, QStringLiteral("Upload file"), authTags, m_secret, now);
+    if (authEvent.id.isEmpty()) {
+        setError(tr("Could not sign the note."));
+        return false;
+    }
+    const QByteArray authorization =
+        QJsonDocument(authEvent.toJson()).toJson(QJsonDocument::Compact).toBase64();
+
+    QNetworkRequest request(target);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Qtnostr/0.1"));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, mimeName);
+    request.setRawHeader("Authorization", QByteArrayLiteral("Nostr ") + authorization);
+    request.setRawHeader("X-SHA-256", sha256.toLatin1());
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+
+    m_error.clear();
+    emit errorChanged();
+    m_uploading = true;
+    m_uploadProgress = 0;
+    emit uploadingChanged();
+    emit uploadProgressChanged();
+
+    QNetworkReply *reply = m_network.put(request, bytes);
+    m_uploadReply = reply;
+    connect(reply, &QNetworkReply::uploadProgress, this, [this, reply](qint64 sent, qint64 total) {
+        if (m_uploadReply != reply || total <= 0)
+            return;
+        const qreal progress = qBound<qreal>(0, static_cast<qreal>(sent) / total, 1);
+        if (qFuzzyCompare(m_uploadProgress + 1, progress + 1))
+            return;
+        m_uploadProgress = progress;
+        emit uploadProgressChanged();
+    });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, sha256, mimeName, size]() {
+        if (m_uploadReply != reply)
+            return;
+        m_uploadReply = nullptr;
+        const QNetworkReply::NetworkError networkError = reply->error();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray body = reply->readAll();
+        const QString networkErrorText = reply->errorString();
+        reply->deleteLater();
+        m_uploading = false;
+        m_uploadProgress = 0;
+        emit uploadingChanged();
+        emit uploadProgressChanged();
+
+        const auto fail = [this](const QString &message) {
+            setError(message);
+            emit uploadFinished({}, message);
+        };
+        if (networkError != QNetworkReply::NoError || status < 200 || status >= 300) {
+            const QString detail = networkError != QNetworkReply::NoError
+                                       ? networkErrorText
+                                       : tr("HTTP %1").arg(status);
+            fail(tr("Upload failed: %1").arg(detail));
+            return;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            fail(tr("The upload server sent an unexpected answer."));
+            return;
+        }
+        const QJsonObject object = document.object();
+        const QString url = object.value(QStringLiteral("url")).toString().trimmed();
+        if (!isHttpUrl(url)) {
+            fail(tr("The upload server sent an unexpected answer."));
+            return;
+        }
+        const QString returnedSha =
+            object.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+        if (!returnedSha.isEmpty() && returnedSha != sha256) {
+            fail(tr("The upload server returned a different file."));
+            return;
+        }
+        const QString returnedMime = object.value(QStringLiteral("type")).toString().trimmed();
+        const qint64 returnedSize =
+            static_cast<qint64>(object.value(QStringLiteral("size")).toDouble());
+        QVariantMap attachment;
+        attachment.insert(QStringLiteral("url"), url);
+        attachment.insert(QStringLiteral("sha256"),
+                          returnedSha.isEmpty() ? sha256 : returnedSha);
+        attachment.insert(QStringLiteral("mime"),
+                          returnedMime.isEmpty() ? mimeName : returnedMime);
+        attachment.insert(QStringLiteral("size"), returnedSize > 0 ? returnedSize : size);
+        emit uploadFinished(attachment, {});
+    });
     return true;
 }
 
@@ -4284,6 +4515,36 @@ void Backend::ingestList(const nostr::Event &event) {
     emit profileUpdated(QString());
 }
 
+void Backend::applyBlossomList(const nostr::Event &event) {
+    m_blossomAt = event.createdAt;
+    m_blossomServers.clear();
+    for (const QStringList &tag : event.tags) {
+        if (tag.size() < 2 || tag.first() != QLatin1String("server"))
+            continue;
+        QUrl url;
+        if (!isHttpUrl(tag.at(1), &url))
+            continue;
+        url.setPath(QString());
+        url.setQuery(QString());
+        url.setFragment(QString());
+        const QString server = url.toString(QUrl::StripTrailingSlash);
+        if (!server.isEmpty() && !m_blossomServers.contains(server))
+            m_blossomServers.append(server);
+    }
+}
+
+void Backend::ingestBlossomServers(const nostr::Event &event) {
+    if (event.pubkey != m_pubkey)
+        return;
+    if (event.createdAt < m_blossomAt)
+        return;
+    applyBlossomList(event);
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    scheduleStateSave();
+}
+
 bool Backend::isBookmarkedEvent(const nostr::Event &event) const {
     const QString address = isAddressableKind(event.kind) ? addressOfEvent(event) : QString();
     const auto matches = [&](const QList<QStringList> &items) {
@@ -4862,6 +5123,9 @@ void Backend::clearIdentityLists() {
     m_bookmarkItems.clear();
     m_bookmarkPrivateItems.clear();
     m_bookmarkAt = 0;
+    m_blossomServers.clear();
+    m_blossomAt = 0;
+    cancelUpload();
     m_badges.clear();
     m_badgeAwards.clear();
     m_profileBadges.clear();
@@ -4908,6 +5172,9 @@ void Backend::reindexLoadedEvents() {
                 m_bookmarkItems = event.tags;
                 m_bookmarkPrivateItems = privateTags;
             }
+        } else if (event.kind == kBlossomListKind && event.pubkey == m_pubkey) {
+            if (event.createdAt >= m_blossomAt)
+                applyBlossomList(event);
         } else if (event.kind == kBadgeDefinitionKind) {
             BadgeDefinition definition;
             definition.createdAt = event.createdAt;
@@ -5059,6 +5326,7 @@ void Backend::cancelPendingOperations() {
     m_pendingExtra = nostr::Event{};
     m_pendingExtraRejects = 0;
     m_pendingExtraError.clear();
+    cancelUpload();
 
     m_contactTimer.stop();
     m_pendingContact = false;

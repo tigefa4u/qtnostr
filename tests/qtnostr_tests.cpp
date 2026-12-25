@@ -426,6 +426,13 @@ class FakeHttpServer : public QObject {
     Q_OBJECT
 
 public:
+    struct Request {
+        QByteArray method;
+        QString path;
+        QHash<QByteArray, QByteArray> headers;
+        QByteArray body;
+    };
+
     explicit FakeHttpServer(QObject *parent = nullptr) : QObject(parent) {
         connect(&m_server, &QTcpServer::newConnection, this, [this] {
             while (QTcpSocket *socket = m_server.nextPendingConnection()) {
@@ -436,11 +443,31 @@ public:
                     const int headerEnd = buffer.indexOf("\r\n\r\n");
                     if (headerEnd < 0)
                         return;
-                    const int lineEnd = buffer.indexOf('\n');
-                    const QByteArray firstLine = buffer.left(lineEnd < 0 ? buffer.size() : lineEnd).trimmed();
+                    const QByteArray headerBlock = buffer.left(headerEnd);
+                    const QList<QByteArray> headerLines = headerBlock.split('\n');
+                    const QByteArray firstLine = headerLines.value(0).trimmed();
                     const QList<QByteArray> parts = firstLine.split(' ');
                     const QString path = parts.size() > 1 ? QString::fromLatin1(parts.at(1)) : QStringLiteral("/");
+                    Request request;
+                    request.method = parts.value(0);
+                    request.path = path;
+                    qint64 contentLength = 0;
+                    for (int i = 1; i < headerLines.size(); ++i) {
+                        const QByteArray line = headerLines.at(i).trimmed();
+                        const int colon = line.indexOf(':');
+                        if (colon <= 0)
+                            continue;
+                        const QByteArray name = line.left(colon).trimmed().toLower();
+                        const QByteArray value = line.mid(colon + 1).trimmed();
+                        request.headers.insert(name, value);
+                        if (name == "content-length")
+                            contentLength = value.toLongLong();
+                    }
+                    if (buffer.size() < headerEnd + 4 + contentLength)
+                        return;
+                    request.body = buffer.mid(headerEnd + 4, static_cast<int>(contentLength));
                     m_requests << path;
+                    m_details << request;
                     const Response response = m_responses.value(path);
                     QByteArray wire = "HTTP/1.1 " + QByteArray::number(response.status) + " " + response.reason
                                       + "\r\n";
@@ -480,6 +507,7 @@ public:
         m_responses.insert(path, response);
     }
     QStringList requests() const { return m_requests; }
+    QList<Request> details() const { return m_details; }
 
 private:
     struct Response {
@@ -493,6 +521,7 @@ private:
     QHash<QString, Response> m_responses;
     QHash<QTcpSocket *, QByteArray> m_buffers;
     QStringList m_requests;
+    QList<Request> m_details;
 };
 
 void typeText(QWindow *window, const QString &text) {
@@ -2390,6 +2419,110 @@ private slots:
             QVERIFY(!(tag.size() >= 2 && tag.first() == "p" && tag.at(1) == pubkeyOf(alice)));
     }
 
+    void uploadsToBlossomAndPublishesImeta() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        FakeHttpServer files;
+        QVERIFY(files.listen());
+        const QByteArray payload = QByteArrayLiteral("hello upload");
+        const QByteArray sha =
+            QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
+        const QByteArray response =
+            QJsonDocument(QJsonObject{{QStringLiteral("url"), files.url("/upload")},
+                                      {QStringLiteral("sha256"), QString::fromLatin1(sha)},
+                                      {QStringLiteral("size"), payload.size()},
+                                      {QStringLiteral("type"), QStringLiteral("text/plain")}})
+                .toJson(QJsonDocument::Compact);
+        files.addPage("/upload", response, "application/json");
+
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QVERIFY(backend.generateIdentity());
+
+        const Entity secret = decodeBech32(backend.nsec());
+        QVERIFY(secret.valid);
+        const Event serverList = Event::createSigned(
+            10063, QString(), {{QStringLiteral("server"), files.url("")}}, secret.data, 2000);
+        QVERIFY(serverList.verifySignature());
+        backend.ingestEvent(serverList.toJson());
+
+        const QString path = dir.path() + "/upload.txt";
+        QVERIFY(write(path, payload));
+        QSignalSpy uploadSpy(&backend, &Backend::uploadFinished);
+        QVERIFY(backend.uploadFile(QUrl::fromLocalFile(path).toString()));
+        QVERIFY(backend.uploading());
+        QTRY_COMPARE_WITH_TIMEOUT(uploadSpy.count(), 1, 5000);
+        QVERIFY(!backend.uploading());
+        QCOMPARE(uploadSpy.first().at(1).toString(), QString());
+        const QVariantMap attachment = uploadSpy.first().at(0).toMap();
+        const QString url = files.url("/upload");
+        QCOMPARE(attachment.value(QStringLiteral("url")).toString(), url);
+        QCOMPARE(attachment.value(QStringLiteral("sha256")).toString(), QString::fromLatin1(sha));
+        QCOMPARE(attachment.value(QStringLiteral("mime")).toString(), QStringLiteral("text/plain"));
+        QCOMPARE(attachment.value(QStringLiteral("size")).toLongLong(), payload.size());
+
+        const QList<FakeHttpServer::Request> requests = files.details();
+        QCOMPARE(requests.size(), 1);
+        const FakeHttpServer::Request request = requests.first();
+        QCOMPARE(request.method, QByteArray("PUT"));
+        QCOMPARE(request.path, QStringLiteral("/upload"));
+        QCOMPARE(request.body, payload);
+        QCOMPARE(request.headers.value("x-sha-256"), sha);
+        QVERIFY(request.headers.value("content-type").startsWith("text/plain"));
+        const QByteArray authorization = request.headers.value("authorization");
+        QVERIFY(authorization.startsWith("Nostr "));
+        bool ok = false;
+        const Event auth = Event::fromJson(
+            QJsonDocument::fromJson(QByteArray::fromBase64(authorization.mid(6))).object(), &ok);
+        QVERIFY(ok);
+        QCOMPARE(auth.kind, 24242);
+        QCOMPARE(auth.pubkey, backend.pubkey());
+        QVERIFY(auth.verifyId());
+        QVERIFY(auth.verifySignature());
+        const QString expectedServer = QStringLiteral("127.0.0.1:%1").arg(
+            QUrl(files.url("")).port());
+        bool hasUpload = false, hasHash = false, hasServer = false, hasExpiration = false;
+        for (const QStringList &tag : auth.tags) {
+            hasUpload = hasUpload || (tag.size() >= 2 && tag.first() == "t" && tag.at(1) == "upload");
+            hasHash = hasHash || (tag.size() >= 2 && tag.first() == "x"
+                                  && tag.at(1) == QString::fromLatin1(sha));
+            hasServer = hasServer
+                        || (tag.size() >= 2 && tag.first() == "server" && tag.at(1) == expectedServer);
+            hasExpiration = hasExpiration
+                            || (tag.size() >= 2 && tag.first() == "expiration"
+                                && tag.at(1).toLongLong() > auth.createdAt);
+        }
+        QVERIFY(hasUpload);
+        QVERIFY(hasHash);
+        QVERIFY(hasServer);
+        QVERIFY(hasExpiration);
+
+        QSignalSpy publishSpy(&backend, &Backend::publishFinished);
+        QVERIFY(backend.publishNote(QStringLiteral("Look ") + url, {}, false, false,
+                                    QVariantList{attachment}));
+        QTRY_COMPARE_WITH_TIMEOUT(publishSpy.count(), 1, 5000);
+        QCOMPARE(publishSpy.first().at(0).toBool(), true);
+        const QJsonObject published = relay.eventOfKind(1);
+        QVERIFY(!published.isEmpty());
+        const Event event = Event::fromJson(published, &ok);
+        QVERIFY(ok);
+        QCOMPARE(event.content, QStringLiteral("Look ") + url);
+        bool hasImeta = false;
+        for (const QStringList &tag : event.tags) {
+            if (tag.size() >= 2 && tag.first() == "imeta" && tag.at(1) == QStringLiteral("url ") + url) {
+                hasImeta = true;
+                QVERIFY(tag.contains(QStringLiteral("m text/plain")));
+                QVERIFY(tag.contains(QStringLiteral("x ") + QString::fromLatin1(sha)));
+                QVERIFY(tag.contains(QStringLiteral("size ") + QString::number(payload.size())));
+            }
+        }
+        QVERIFY(hasImeta);
+    }
+
     void publishRejectionIsShown() {
         FakeRelay relay;
         relay.autoOk = false;
@@ -3443,6 +3576,11 @@ private slots:
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY(composeDialog->property("opened").toBool());
         QTRY_VERIFY(composeField->hasActiveFocus());
+        auto *uploadButton = window->findChild<QObject *>("uploadButton");
+        QVERIFY(uploadButton);
+        QTRY_VERIFY(uploadButton->property("visible").toBool());
+        QVERIFY(uploadButton->property("enabled").toBool());
+        QVERIFY(window->findChild<QObject *>("uploadFileDialog"));
         typeText(window, QStringLiteral("Draft note"));
         QTRY_COMPARE(composeField->property("text").toString(), QString("Draft note"));
 

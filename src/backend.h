@@ -42,6 +42,8 @@ class Backend : public QObject {
     Q_PROPERTY(int relayCount READ relayCount NOTIFY relaysChanged)
     Q_PROPERTY(int connectedRelays READ connectedRelays NOTIFY relaysChanged)
     Q_PROPERTY(bool publishing READ publishing NOTIFY publishingChanged)
+    Q_PROPERTY(bool uploading READ uploading NOTIFY uploadingChanged)
+    Q_PROPERTY(qreal uploadProgress READ uploadProgress NOTIFY uploadProgressChanged)
     Q_PROPERTY(bool publicMode READ publicMode NOTIFY modeChanged)
     Q_PROPERTY(QString hashtagFilter READ hashtagFilter NOTIFY hashtagChanged)
     Q_PROPERTY(QString timelinePubkey READ timelinePubkey NOTIFY timelineChanged)
@@ -84,6 +86,8 @@ public:
     int relayCount() const;
     int connectedRelays() const;
     bool publishing() const { return m_publishing; }
+    bool uploading() const { return m_uploading; }
+    qreal uploadProgress() const { return m_uploadProgress; }
     bool publicMode() const { return m_publicMode; }
     QString hashtagFilter() const { return m_hashtagFilter; }
     QString timelinePubkey() const { return m_timelinePubkey; }
@@ -104,7 +108,9 @@ public:
     Q_INVOKABLE void leavePublic();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE bool publishNote(const QString &content, const QString &subject = {},
-                                 bool sensitive = false, bool protectedEvent = false);
+                                 bool sensitive = false, bool protectedEvent = false,
+                                 const QVariantList &attachments = {});
+    Q_INVOKABLE bool uploadFile(const QString &fileUrl);
     Q_INVOKABLE bool sendMessage(const QString &pubkey, const QString &text,
                                  const QString &subject = {}, const QString &replyToId = {});
     Q_INVOKABLE void toggleFollow();
@@ -171,6 +177,8 @@ signals:
     void statusChanged();
     void relaysChanged();
     void publishingChanged();
+    void uploadingChanged();
+    void uploadProgressChanged();
     void modeChanged();
     void hashtagChanged();
     void timelineChanged();
@@ -183,6 +191,7 @@ signals:
     void mutedChanged();
     void profileUpdated(const QString &pubkey);
     void publishFinished(bool ok, const QString &error);
+    void uploadFinished(const QVariantMap &attachment, const QString &error);
     void followFinished(bool ok, const QString &error);
 
 private:
@@ -355,6 +364,11 @@ private:
 
     // Compose helpers: NIP-27 mentions and quotes, NIP-30 emoji, NIP-14/36.
     void addComposeTags(const QString &content, QList<QStringList> *tags) const;
+    void addAttachmentTags(const QString &content, const QVariantList &attachments,
+                           QList<QStringList> *tags) const;
+    void ingestBlossomServers(const nostr::Event &event);
+    void applyBlossomList(const nostr::Event &event);
+    void cancelUpload();
     QString firstRelayHint() const;
     void sendRelayAuth(const QString &url, const QString &challenge);
     bool publishDmInbox();
@@ -382,6 +396,11 @@ private:
     QString m_pubkey;
     QByteArray m_secret;
     RelayPool m_pool;
+    QStringList m_blossomServers;
+    qint64 m_blossomAt = 0;
+    QNetworkReply *m_uploadReply = nullptr;
+    bool m_uploading = false;
+    qreal m_uploadProgress = 0;
 
     QHash<QString, nostr::Event> m_events;
     QHash<QString, Profile> m_profiles;
