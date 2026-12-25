@@ -11,6 +11,7 @@ Read and write Nostr notes from the keyboard. Qtnostr is a small Omarchy desktop
 - **Hashtags**: Clicking a `#hashtag` asks relays for notes with that tag (NIP-12 `#t` filter) and filters the feed to notes whose text or NIP-24 `t` tags contain it. `Esc` or `T` clears the hashtag filter.
 - **User timelines**: Press `U` or click **User timeline** to fetch and show only the selected note author's notes from relays.
 - **Replies**: Press `Shift+R` or click **Reply** to reply to the selected note. Replies carry NIP-10 `e` thread tags (`root`/`reply`), a `p` tag for the author, and any `p` tags from the note being replied to.
+- **Profile metadata**: notes show the author's circular avatar (with an initial fallback), display name, NIP-05 handle badge, and short npub. Press `P` or click an avatar or name to open the author's profile card with the npub, bio, website, and join date. Profile metadata comes from kind 0 events and is cached locally.
 - **Encrypted notes**: NIP-04 kind 4 direct messages and NIP-17/NIP-59 gift-wrapped kind 14/15 messages are decrypted for the current identity and shown with an **Encrypted** badge; unreadable messages show a locked notice. Only ciphertext is written to the cache.
 - **Write** a note, publish it to your relays, and see the relay's `OK` or the rejection message in the window. A note that isn't accepted stays in the editor.
 - **Identity**: generate a new key or import an `nsec`, `npub`, hex key, or `nprofile`. An `npub` gives a read-only identity. The secret key is stored only on this computer, in a file only you can read, and is never sent anywhere except as part of the signatures you publish.
@@ -27,7 +28,7 @@ bin/test
 cmake --install build --prefix ~/.local
 ```
 
-Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6's base, declarative, SVG, and Multimedia modules plus OpenSSL; the tests also use Qt Test.
+Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6's base, declarative, SVG, Multimedia, and 5Compat GraphicalEffects modules plus OpenSSL; the tests also use Qt Test.
 
 ## Keyboard
 
@@ -40,6 +41,7 @@ Then start `qtnostr` or pick **Qtnostr** in the app launcher. The app needs Qt 6
 | `F` | Follow or unfollow the author |
 | `T` | Switch between your feed and the public timeline (also leaves a filter) |
 | `U` | View the selected note's author timeline |
+| `P` | Open the selected author's profile |
 | `Shift+R` | Reply to the selected note |
 | `C` | Copy the selected note's text |
 | `R` | Manage relays |

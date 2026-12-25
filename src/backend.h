@@ -29,6 +29,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString npub READ npub NOTIFY identityChanged)
     Q_PROPERTY(QString nsec READ nsec NOTIFY identityChanged)
     Q_PROPERTY(QString displayName READ displayName NOTIFY identityChanged)
+    Q_PROPERTY(QVariantMap identityProfile READ identityProfile NOTIFY identityChanged)
     Q_PROPERTY(QVariantList notes READ notes NOTIFY notesChanged)
     Q_PROPERTY(int noteCount READ noteCount NOTIFY notesChanged)
     Q_PROPERTY(int selectedIndex READ selectedIndex NOTIFY selectionChanged)
@@ -63,6 +64,7 @@ public:
     QString npub() const;
     QString nsec() const;
     QString displayName() const;
+    QVariantMap identityProfile() const;
     QVariantList notes() const { return m_notes; }
     int noteCount() const { return m_notes.size(); }
     int selectedIndex() const { return m_selected; }
@@ -108,6 +110,7 @@ public:
     Q_INVOKABLE QString shortKey(const QString &text) const;
     Q_INVOKABLE QString npubFor(const QString &pubkey) const;
     Q_INVOKABLE QString noteFor(const QString &id) const;
+    Q_INVOKABLE QVariantMap profileFor(const QString &pubkey) const;
 
     // Feed events straight in, for tests and the headless commands.
     void ingestEvent(const QJsonObject &object);
@@ -141,6 +144,7 @@ private:
         QList<QStringList> tags;
     };
     struct Profile {
+        qint64 createdAt = 0;
         qint64 updatedAt = 0;
         QString name;
         QString displayName;
@@ -215,6 +219,7 @@ private:
     void finishContactPublish(bool ok, const QString &message);
     void handleContactTimeout();
     QString profileName(const QString &pubkey) const;
+    QVariantMap profileMap(const QString &pubkey) const;
     QString mentionLabel(const NostrMention &mention) const;
     QString shortNpubFor(const QString &pubkey) const;
     static QString initialFor(const QString &name);

@@ -120,10 +120,12 @@ ApplicationWindow {
     readonly property bool anyDialog: composeDialog.opened || identityDialog.opened
                                       || relaysDialog.opened || discardDialog.opened
                                       || identityConfirmDialog.opened || quitDialog.opened
+                                      || profileDialog.opened
     readonly property bool singleKeys: !anyDialog && !help.opened
     readonly property var selected: backend.selectedNote
     readonly property bool composeDirty: composeField.text.trim().length > 0
     property string lastSelectedNoteId: ""
+    property var profileData: ({})
 
     onClosing: function(close) {
         if (backend.publishing) {
@@ -169,6 +171,30 @@ ApplicationWindow {
             composeDialog.open()
     }
 
+    function handleFor(nip05) {
+        var text = (nip05 || "").trim()
+        if (text === "")
+            return ""
+        var at = text.indexOf("@")
+        if (at <= 0)
+            return text
+        var local = text.substring(0, at)
+        return local === "_" ? text.substring(at + 1) : text
+    }
+
+    function formatJoined(seconds) {
+        if (!seconds || seconds <= 0)
+            return ""
+        return new Date(seconds * 1000).toLocaleDateString(Qt.locale(translator.language), Locale.LongFormat)
+    }
+
+    function openProfile(pubkey) {
+        if (!pubkey)
+            return
+        win.profileData = backend.profileFor(pubkey)
+        profileDialog.open()
+    }
+
     function openIdentity() {
         backend.clearError()
         identityDialog.open()
@@ -202,6 +228,7 @@ ApplicationWindow {
     Shortcut { sequence: "F"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.toggleFollow() }
     Shortcut { sequence: "T"; enabled: win.singleKeys && (backend.hasIdentity || backend.timelinePubkey !== ""); onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
     Shortcut { sequence: "U"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== "" && win.selected.encrypted !== true; onActivated: backend.viewUserTimeline(win.selected.pubkey || "") }
+    Shortcut { sequence: "P"; enabled: win.singleKeys && backend.noteCount > 0 && (win.selected.pubkey || "") !== ""; onActivated: win.openProfile(win.selected.pubkey || "") }
     Shortcut { sequence: "Shift+R"; enabled: win.singleKeys && backend.noteCount > 0 && win.selected.encrypted !== true && win.selected.locked !== true; onActivated: win.openReply() }
     Shortcut { sequence: "R"; enabled: win.singleKeys; onActivated: win.openRelays() }
     Shortcut { sequence: "I"; enabled: win.singleKeys; onActivated: win.openIdentity() }
@@ -325,10 +352,47 @@ ApplicationWindow {
                         }
                     }
 
+                    RowLayout {
+                        spacing: 8
+                        visible: backend.hasIdentity
+
+                        Avatar {
+                            id: headerAvatar
+                            objectName: "headerAvatar"
+                            Layout.preferredWidth: Math.round(24 * win.layoutScale)
+                            Layout.preferredHeight: Math.round(24 * win.layoutScale)
+                            size: Math.round(24 * win.layoutScale)
+                            source: backend.identityProfile.avatar || ""
+                            initial: backend.identityProfile.initial || "?"
+                            own: true
+                            panelColor: win.panel
+                            lineColor: win.line
+                            textColor: win.fg
+                            accentColor: win.accentColor
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: win.openProfile(backend.pubkey)
+                            }
+                        }
+
+                        PlainLabel {
+                            font.pixelSize: win.fontSize("subtitle", 13)
+                            color: win.fg
+                            text: qsTr("You: %1").arg(backend.displayName)
+
+                            MouseArea {
+                                anchors.fill: parent
+                                onClicked: win.openIdentity()
+                            }
+                        }
+                    }
                     PlainLabel {
+                        visible: !backend.hasIdentity
                         font.pixelSize: win.fontSize("subtitle", 13)
-                        color: backend.hasIdentity ? win.fg : win.muted
-                        text: backend.hasIdentity ? qsTr("You: %1").arg(backend.displayName) : qsTr("No identity")
+                        color: win.muted
+                        text: qsTr("No identity")
 
                         MouseArea {
                             anchors.fill: parent
@@ -422,61 +486,93 @@ ApplicationWindow {
                                     required property int index
                                     required property var modelData
                                     width: ListView.view.width
-                                    height: Math.round(92 * win.layoutScale)
+                                    height: Math.round(100 * win.layoutScale)
                                     color: index === backend.selectedIndex ? win.selectedBg
                                            : noteMouse.containsMouse ? Qt.rgba(win.fg.r, win.fg.g, win.fg.b, 0.04) : "transparent"
 
-                                    ColumnLayout {
+                                    RowLayout {
                                         anchors.fill: parent
                                         anchors.leftMargin: Math.round(12 * win.layoutScale)
                                         anchors.rightMargin: Math.round(12 * win.layoutScale)
                                         anchors.topMargin: Math.round(10 * win.layoutScale)
                                         anchors.bottomMargin: Math.round(10 * win.layoutScale)
-                                        spacing: 4
+                                        spacing: Math.round(10 * win.layoutScale)
 
-                                        RowLayout {
+                                        Avatar {
+                                            id: feedAvatar
+                                            objectName: "feedAvatar"
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.preferredWidth: Math.round(34 * win.layoutScale)
+                                            Layout.preferredHeight: Math.round(34 * win.layoutScale)
+                                            size: Math.round(34 * win.layoutScale)
+                                            source: modelData.avatar || ""
+                                            initial: modelData.initial || "?"
+                                            own: modelData.own === true
+                                            panelColor: win.panel
+                                            lineColor: win.line
+                                            textColor: win.fg
+                                            accentColor: win.accentColor
+                                        }
+
+                                        ColumnLayout {
                                             Layout.fillWidth: true
-                                            spacing: 8
+                                            Layout.fillHeight: true
+                                            spacing: 2
 
-                                            PlainLabel {
+                                            RowLayout {
                                                 Layout.fillWidth: true
-                                                elide: Text.ElideRight
-                                                text: modelData.author
-                                                font.bold: true
-                                                font.pixelSize: win.fontSize("subtitle", 13)
-                                            }
-                                            Rectangle {
-                                                visible: modelData.encrypted === true
-                                                Layout.preferredHeight: Math.max(18, Math.round(20 * win.layoutScale))
-                                                Layout.preferredWidth: feedEncryptedLabel.implicitWidth + 10
-                                                color: win.selectedBg
-                                                border.color: win.line
-                                                border.width: 1
+                                                spacing: 8
 
                                                 PlainLabel {
-                                                    id: feedEncryptedLabel
-                                                    anchors.centerIn: parent
-                                                    text: qsTr("Encrypted")
-                                                    color: win.accentColor
+                                                    Layout.fillWidth: true
+                                                    elide: Text.ElideRight
+                                                    text: modelData.author
                                                     font.bold: true
-                                                    font.pixelSize: win.fontSize("body-small", 10)
+                                                    font.pixelSize: win.fontSize("subtitle", 13)
+                                                }
+                                                Rectangle {
+                                                    visible: modelData.encrypted === true
+                                                    Layout.preferredHeight: Math.max(18, Math.round(20 * win.layoutScale))
+                                                    Layout.preferredWidth: feedEncryptedLabel.implicitWidth + 10
+                                                    color: win.selectedBg
+                                                    border.color: win.line
+                                                    border.width: 1
+
+                                                    PlainLabel {
+                                                        id: feedEncryptedLabel
+                                                        anchors.centerIn: parent
+                                                        text: qsTr("Encrypted")
+                                                        color: win.accentColor
+                                                        font.bold: true
+                                                        font.pixelSize: win.fontSize("body-small", 10)
+                                                    }
+                                                }
+                                                PlainLabel {
+                                                    text: win.formatTime(modelData.createdAt, translator.language)
+                                                    color: win.muted
+                                                    font.pixelSize: win.fontSize("body-small", 11)
                                                 }
                                             }
+
                                             PlainLabel {
-                                                text: win.formatTime(modelData.createdAt, translator.language)
+                                                objectName: "feedHandle"
+                                                Layout.fillWidth: true
+                                                visible: (modelData.nip05 || "") !== ""
+                                                elide: Text.ElideRight
+                                                text: visible ? win.handleFor(modelData.nip05) : ""
                                                 color: win.muted
                                                 font.pixelSize: win.fontSize("body-small", 11)
                                             }
-                                        }
 
-                                        PlainLabel {
-                                            Layout.fillWidth: true
-                                            text: modelData.preview || modelData.content
-                                            wrapMode: Text.WordWrap
-                                            maximumLineCount: 2
-                                            elide: Text.ElideRight
-                                            font.pixelSize: win.fontSize("subtitle", 13)
-                                            color: win.fg
+                                            PlainLabel {
+                                                Layout.fillWidth: true
+                                                text: modelData.preview || modelData.content
+                                                wrapMode: Text.WordWrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                                font.pixelSize: win.fontSize("subtitle", 13)
+                                                color: win.fg
+                                            }
                                         }
                                     }
 
@@ -550,18 +646,24 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         spacing: 14
 
-                                        Rectangle {
-                                            Layout.preferredWidth: 48
-                                            Layout.preferredHeight: 48
-                                            radius: 24
-                                            color: win.selected.own ? win.selectedBg : win.panel
+                                        Avatar {
+                                            id: detailAvatar
+                                            objectName: "detailAvatar"
+                                            Layout.preferredWidth: Math.round(52 * win.layoutScale)
+                                            Layout.preferredHeight: Math.round(52 * win.layoutScale)
+                                            size: Math.round(52 * win.layoutScale)
+                                            source: win.selected.avatar || ""
+                                            initial: win.selected.initial || "?"
+                                            own: win.selected.own === true
+                                            panelColor: win.panel
+                                            lineColor: win.line
+                                            textColor: win.fg
+                                            accentColor: win.accentColor
 
-                                            PlainLabel {
-                                                anchors.centerIn: parent
-                                                text: win.selected.initial || "?"
-                                                font.pixelSize: win.fontSize("heading", 20)
-                                                font.bold: true
-                                                color: win.selected.own ? win.accentColor : win.fg
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: win.openProfile(win.selected.pubkey || "")
                                             }
                                         }
 
@@ -571,7 +673,7 @@ ApplicationWindow {
 
                                             RowLayout {
                                                 Layout.fillWidth: true
-                                                spacing: 10
+                                                spacing: 8
 
                                                 PlainLabel {
                                                     Layout.fillWidth: true
@@ -579,6 +681,30 @@ ApplicationWindow {
                                                     text: win.selected.author || ""
                                                     font.pixelSize: win.fontSize("heading", 18)
                                                     font.bold: true
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: win.openProfile(win.selected.pubkey || "")
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    objectName: "detailNip05Badge"
+                                                    visible: (win.selected.nip05 || "") !== ""
+                                                    Layout.preferredWidth: Math.round(16 * win.layoutScale)
+                                                    Layout.preferredHeight: Math.round(16 * win.layoutScale)
+                                                    radius: width / 2
+                                                    color: win.selectedBg
+                                                    border.color: win.line
+                                                    border.width: 1
+
+                                                    PlainLabel {
+                                                        anchors.centerIn: parent
+                                                        text: "✓"
+                                                        color: win.accentColor
+                                                        font.bold: true
+                                                        font.pixelSize: Math.max(9, Math.round(10 * win.layoutScale))
+                                                    }
                                                 }
                                                 Rectangle {
                                                     visible: win.selected.encrypted === true
@@ -604,14 +730,36 @@ ApplicationWindow {
                                                 }
                                             }
 
-                                            PlainLabel {
-                                                text: backend.shortKey(backend.npubFor(win.selected.pubkey || ""))
-                                                color: win.muted
-                                                font.pixelSize: win.fontSize("body", 12)
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 7
 
-                                                MouseArea {
-                                                    anchors.fill: parent
-                                                    onClicked: backend.copyText(backend.npubFor(win.selected.pubkey || ""))
+                                                PlainLabel {
+                                                    objectName: "detailNip05"
+                                                    Layout.fillWidth: true
+                                                    visible: (win.selected.nip05 || "") !== ""
+                                                    elide: Text.ElideRight
+                                                    text: visible ? win.handleFor(win.selected.nip05) : ""
+                                                    color: win.muted
+                                                    font.pixelSize: win.fontSize("body", 12)
+                                                }
+                                                PlainLabel {
+                                                    visible: (win.selected.nip05 || "") !== ""
+                                                    text: "·"
+                                                    color: win.muted
+                                                    font.pixelSize: win.fontSize("body", 12)
+                                                }
+                                                PlainLabel {
+                                                    Layout.fillWidth: (win.selected.nip05 || "") === ""
+                                                    text: backend.shortKey(backend.npubFor(win.selected.pubkey || ""))
+                                                    color: win.muted
+                                                    font.pixelSize: win.fontSize("body", 12)
+
+                                                    MouseArea {
+                                                        anchors.fill: parent
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: backend.copyText(backend.npubFor(win.selected.pubkey || ""))
+                                                    }
                                                 }
                                             }
                                         }
@@ -784,41 +932,121 @@ ApplicationWindow {
 
                             RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 12
+                                spacing: 14
 
-                                PlainLabel {
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                    text: win.selected.author || ""
-                                    font.pixelSize: win.fontSize("heading", 20)
-                                    font.bold: true
-                                }
-                                Rectangle {
-                                    visible: win.selected.encrypted === true
-                                    Layout.preferredHeight: Math.max(20, Math.round(22 * win.layoutScale))
-                                    Layout.preferredWidth: readingEncryptedLabel.implicitWidth + 12
-                                    color: win.selectedBg
-                                    border.color: win.line
-                                    border.width: 1
+                                Avatar {
+                                    objectName: "readingAvatar"
+                                    Layout.preferredWidth: Math.round(56 * win.layoutScale)
+                                    Layout.preferredHeight: Math.round(56 * win.layoutScale)
+                                    size: Math.round(56 * win.layoutScale)
+                                    source: win.selected.avatar || ""
+                                    initial: win.selected.initial || "?"
+                                    own: win.selected.own === true
+                                    panelColor: win.panel
+                                    lineColor: win.line
+                                    textColor: win.fg
+                                    accentColor: win.accentColor
 
-                                    PlainLabel {
-                                        id: readingEncryptedLabel
-                                        anchors.centerIn: parent
-                                        text: qsTr("Encrypted")
-                                        color: win.accentColor
-                                        font.bold: true
-                                        font.pixelSize: win.fontSize("body-small", 11)
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: win.openProfile(win.selected.pubkey || "")
                                     }
                                 }
-                                PlainLabel {
-                                    text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
-                                    color: win.muted
-                                    font.pixelSize: win.fontSize("subtitle", 13)
-                                }
-                                PlainLabel {
-                                    text: qsTr("Esc")
-                                    color: win.muted
-                                    font.pixelSize: win.fontSize("body", 12)
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        PlainLabel {
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                            text: win.selected.author || ""
+                                            font.pixelSize: win.fontSize("heading", 20)
+                                            font.bold: true
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: win.openProfile(win.selected.pubkey || "")
+                                            }
+                                        }
+                                        Rectangle {
+                                            objectName: "readingNip05Badge"
+                                            visible: (win.selected.nip05 || "") !== ""
+                                            Layout.preferredWidth: Math.round(17 * win.layoutScale)
+                                            Layout.preferredHeight: Math.round(17 * win.layoutScale)
+                                            radius: width / 2
+                                            color: win.selectedBg
+                                            border.color: win.line
+                                            border.width: 1
+
+                                            PlainLabel {
+                                                anchors.centerIn: parent
+                                                text: "✓"
+                                                color: win.accentColor
+                                                font.bold: true
+                                                font.pixelSize: Math.max(9, Math.round(10 * win.layoutScale))
+                                            }
+                                        }
+                                        Rectangle {
+                                            visible: win.selected.encrypted === true
+                                            Layout.preferredHeight: Math.max(20, Math.round(22 * win.layoutScale))
+                                            Layout.preferredWidth: readingEncryptedLabel.implicitWidth + 12
+                                            color: win.selectedBg
+                                            border.color: win.line
+                                            border.width: 1
+
+                                            PlainLabel {
+                                                id: readingEncryptedLabel
+                                                anchors.centerIn: parent
+                                                text: qsTr("Encrypted")
+                                                color: win.accentColor
+                                                font.bold: true
+                                                font.pixelSize: win.fontSize("body-small", 11)
+                                            }
+                                        }
+                                        PlainLabel {
+                                            text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("subtitle", 13)
+                                        }
+                                        PlainLabel {
+                                            text: qsTr("Esc")
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("body", 12)
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 7
+
+                                        PlainLabel {
+                                            objectName: "readingNip05"
+                                            Layout.fillWidth: true
+                                            visible: (win.selected.nip05 || "") !== ""
+                                            elide: Text.ElideRight
+                                            text: visible ? win.handleFor(win.selected.nip05) : ""
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("body", 13)
+                                        }
+                                        PlainLabel {
+                                            visible: (win.selected.nip05 || "") !== ""
+                                            text: "·"
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("body", 13)
+                                        }
+                                        PlainLabel {
+                                            text: backend.shortKey(backend.npubFor(win.selected.pubkey || ""))
+                                            color: win.muted
+                                            font.pixelSize: win.fontSize("body", 13)
+                                        }
+                                    }
                                 }
                             }
 
@@ -1222,6 +1450,195 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: profileDialog
+        objectName: "profileDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        padding: win.dialogPadding
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle {
+            color: win.bg
+            border.color: win.line
+            border.width: 1
+        }
+
+        Flickable {
+            id: profileFlick
+            objectName: "profileFlick"
+            implicitWidth: profileBody.implicitWidth
+            implicitHeight: Math.min(profileBody.implicitHeight, win.dialogMaxHeight)
+            contentWidth: width
+            contentHeight: profileBody.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            readonly property real gutter: contentHeight > height ? win.scrollGutter : 0
+            Keys.onPressed: function(event) { win.handleScrollKeys(profileFlick, event, false) }
+
+            ScrollBar.vertical: ScrollBar {
+                policy: profileFlick.contentHeight > profileFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+            }
+
+            ColumnLayout {
+                id: profileBody
+                width: profileFlick.width - profileFlick.gutter
+                implicitWidth: Math.min(Math.round(460 * win.layoutScale), win.dialogMaxWidth)
+                spacing: 14
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+
+                    Avatar {
+                        id: profileAvatar
+                        objectName: "profileAvatar"
+                        Layout.preferredWidth: Math.round(72 * win.layoutScale)
+                        Layout.preferredHeight: Math.round(72 * win.layoutScale)
+                        size: Math.round(72 * win.layoutScale)
+                        source: win.profileData.avatar || ""
+                        initial: win.profileData.initial || "?"
+                        own: win.profileData.own === true
+                        panelColor: win.panel
+                        lineColor: win.line
+                        textColor: win.fg
+                        accentColor: win.accentColor
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            PlainLabel {
+                                objectName: "profileName"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: win.profileData.displayName || win.profileData.author || ""
+                                font.pixelSize: win.fontSize("heading", 18)
+                                font.bold: true
+                            }
+                            Rectangle {
+                                objectName: "profileNip05Badge"
+                                visible: (win.profileData.nip05 || "") !== ""
+                                Layout.preferredWidth: Math.round(17 * win.layoutScale)
+                                Layout.preferredHeight: Math.round(17 * win.layoutScale)
+                                radius: width / 2
+                                color: win.selectedBg
+                                border.color: win.line
+                                border.width: 1
+
+                                PlainLabel {
+                                    anchors.centerIn: parent
+                                    text: "✓"
+                                    color: win.accentColor
+                                    font.bold: true
+                                    font.pixelSize: Math.max(9, Math.round(10 * win.layoutScale))
+                                }
+                            }
+                        }
+
+                        PlainLabel {
+                            objectName: "profileNip05"
+                            Layout.fillWidth: true
+                            visible: (win.profileData.nip05 || "") !== ""
+                            elide: Text.ElideRight
+                            text: visible ? win.handleFor(win.profileData.nip05) : ""
+                            color: win.accentColor
+                            font.pixelSize: win.fontSize("subtitle", 13)
+                        }
+                        PlainLabel {
+                            objectName: "profileNpub"
+                            Layout.fillWidth: true
+                            elide: Text.ElideMiddle
+                            text: backend.shortKey(win.profileData.npub || "")
+                            color: win.muted
+                            font.pixelSize: win.fontSize("body", 12)
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: backend.copyText(win.profileData.npub || "")
+                            }
+                        }
+                    }
+                }
+
+                PlainLabel {
+                    objectName: "profileAbout"
+                    Layout.fillWidth: true
+                    visible: (win.profileData.about || "") !== ""
+                    wrapMode: Text.Wrap
+                    text: visible ? win.profileData.about : ""
+                    font.pixelSize: win.fontSize("subtitle", 13)
+                    lineHeight: 1.25
+                }
+
+                PlainLabel {
+                    objectName: "profileWebsite"
+                    Layout.fillWidth: true
+                    visible: (win.profileData.website || "") !== ""
+                    elide: Text.ElideMiddle
+                    text: visible ? win.profileData.website : ""
+                    color: win.accentColor
+                    font.pixelSize: win.fontSize("body", 13)
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.openUrl(win.profileData.website || "")
+                    }
+                }
+
+                PlainLabel {
+                    objectName: "profileJoined"
+                    Layout.fillWidth: true
+                    visible: (win.profileData.createdAt || 0) > 0
+                    text: visible ? qsTr("Joined %1").arg(win.formatJoined(win.profileData.createdAt)) : ""
+                    color: win.muted
+                    font.pixelSize: win.fontSize("body", 12)
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 1
+                    color: win.line
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    PanelButton {
+                        id: profileTimelineButton
+                        objectName: "profileTimelineButton"
+                        visible: (win.profileData.pubkey || "") !== "" && win.profileData.own !== true
+                        text: qsTr("User timeline")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: {
+                            var pubkey = win.profileData.pubkey || ""
+                            profileDialog.close()
+                            backend.viewUserTimeline(pubkey)
+                        }
+                    }
+                    Item { Layout.fillWidth: true }
+                    PanelButton {
+                        id: closeProfileButton
+                        objectName: "closeProfileButton"
+                        text: qsTr("Close")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: profileDialog.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
         id: identityDialog
         objectName: "identityDialog"
         anchors.centerIn: Overlay.overlay
@@ -1282,11 +1699,43 @@ ApplicationWindow {
                     spacing: 8
                     visible: backend.hasIdentity
 
-                    PlainLabel {
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: backend.displayName
-                        font.pixelSize: win.fontSize("heading", 16)
-                        font.bold: true
+                        spacing: 10
+
+                        Avatar {
+                            objectName: "identityAvatar"
+                            Layout.preferredWidth: Math.round(40 * win.layoutScale)
+                            Layout.preferredHeight: Math.round(40 * win.layoutScale)
+                            size: Math.round(40 * win.layoutScale)
+                            source: backend.identityProfile.avatar || ""
+                            initial: backend.identityProfile.initial || "?"
+                            own: true
+                            panelColor: win.panel
+                            lineColor: win.line
+                            textColor: win.fg
+                            accentColor: win.accentColor
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+
+                            PlainLabel {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: backend.displayName
+                                font.pixelSize: win.fontSize("heading", 16)
+                                font.bold: true
+                            }
+                            PlainLabel {
+                                Layout.fillWidth: true
+                                visible: (backend.identityProfile.nip05 || "") !== ""
+                                elide: Text.ElideRight
+                                text: visible ? win.handleFor(backend.identityProfile.nip05) : ""
+                                color: win.muted
+                                font.pixelSize: win.fontSize("body", 12)
+                            }
+                        }
                     }
 
                     PlainLabel {
@@ -1850,6 +2299,7 @@ ApplicationWindow {
                         { keys: "Home / End", action: qsTr("Jump to the first or last note") },
                         { keys: "Return", action: qsTr("Read the selected note full screen") },
                         { keys: "F", action: qsTr("Follow or unfollow the author") },
+                        { keys: "P", action: qsTr("Open the selected author's profile") },
                         { keys: "T", action: qsTr("Switch between your feed and the public timeline") },
                         { keys: "U", action: qsTr("View the selected note's author timeline") },
                         { keys: "Shift+R", action: qsTr("Reply to the selected note") },

@@ -204,9 +204,12 @@ QString pubkeyOf(const QByteArray &seckey) {
     return nostr::bytesToHex(pubkey);
 }
 
-QJsonObject profileEvent(const QByteArray &seckey, const QString &name, qint64 createdAt) {
+QJsonObject profileEvent(const QByteArray &seckey, const QString &name, qint64 createdAt,
+                         const QJsonObject &extra = {}) {
     using namespace nostr;
-    const QJsonObject meta{{QStringLiteral("name"), name}, {QStringLiteral("display_name"), name}};
+    QJsonObject meta{{QStringLiteral("name"), name}, {QStringLiteral("display_name"), name}};
+    for (auto it = extra.begin(); it != extra.end(); ++it)
+        meta.insert(it.key(), it.value());
     return Event::createSigned(0, QString::fromUtf8(QJsonDocument(meta).toJson(QJsonDocument::Compact)), {},
                                seckey, createdAt)
         .toJson();
@@ -1022,6 +1025,66 @@ private slots:
         QTRY_VERIFY(feedRequestCount() > before);
     }
 
+
+    void profileMetadataAppearsInNotesAndProfileCards() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const QString alicePubkey = pubkeyOf(alice);
+        backend.ingestEvent(profileEvent(alice, "Alice", 1500, {
+            {QStringLiteral("nip05"), QStringLiteral("alice@example.test")},
+            {QStringLiteral("about"), QStringLiteral("Alice bio")},
+            {QStringLiteral("picture"), QStringLiteral("https://example.test/alice.png")},
+            {QStringLiteral("website"), QStringLiteral("https://alice.example")}
+        }));
+        const Event aliceNote = Event::createSigned(1, QStringLiteral("hello"), {}, alice, 2000);
+        backend.ingestEvent(aliceNote.toJson());
+
+        const QVariantMap note = backend.selectedNote();
+        QCOMPARE(note.value(QStringLiteral("id")).toString(), aliceNote.id);
+        QCOMPARE(note.value(QStringLiteral("avatar")).toString(), QStringLiteral("https://example.test/alice.png"));
+        QCOMPARE(note.value(QStringLiteral("nip05")).toString(), QStringLiteral("alice@example.test"));
+        QCOMPARE(note.value(QStringLiteral("about")).toString(), QStringLiteral("Alice bio"));
+        QCOMPARE(note.value(QStringLiteral("website")).toString(), QStringLiteral("https://alice.example"));
+        QCOMPARE(note.value(QStringLiteral("profileCreatedAt")).toDouble(), 1500.0);
+
+        QVariantMap profile = backend.profileFor(alicePubkey);
+        QCOMPARE(profile.value(QStringLiteral("displayName")).toString(), QStringLiteral("Alice"));
+        QCOMPARE(profile.value(QStringLiteral("npub")).toString(), backend.npubFor(alicePubkey));
+        QCOMPARE(profile.value(QStringLiteral("avatar")).toString(), QStringLiteral("https://example.test/alice.png"));
+        QCOMPARE(profile.value(QStringLiteral("nip05")).toString(), QStringLiteral("alice@example.test"));
+        QCOMPARE(profile.value(QStringLiteral("about")).toString(), QStringLiteral("Alice bio"));
+        QCOMPARE(profile.value(QStringLiteral("website")).toString(), QStringLiteral("https://alice.example"));
+        QCOMPARE(profile.value(QStringLiteral("createdAt")).toDouble(), 1500.0);
+        QVERIFY(!profile.value(QStringLiteral("own")).toBool());
+        QVERIFY(profile.value(QStringLiteral("hasProfile")).toBool());
+        QVERIFY(backend.profileFor(QStringLiteral("not-a-pubkey")).isEmpty());
+
+        // Local or script URLs in metadata stay out of the display.
+        backend.ingestEvent(profileEvent(bob, "Bob", 1600, {
+            {QStringLiteral("picture"), QStringLiteral("file:///tmp/avatar.png")},
+            {QStringLiteral("website"), QStringLiteral("javascript:alert(1)")}
+        }));
+        const Event bobNote = Event::createSigned(1, QStringLiteral("bob note"), {}, bob, 3000);
+        backend.ingestEvent(bobNote.toJson());
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("id")).toString(), bobNote.id);
+        QVERIFY(backend.selectedNote().value(QStringLiteral("avatar")).toString().isEmpty());
+        QVERIFY(backend.selectedNote().value(QStringLiteral("website")).toString().isEmpty());
+
+        // The earliest profile event time is kept as the join time and survives reload.
+        backend.ingestEvent(profileEvent(alice, "Alice", 1400, {
+            {QStringLiteral("nip05"), QStringLiteral("alice@example.test")}
+        }));
+        QCOMPARE(backend.profileFor(alicePubkey).value(QStringLiteral("createdAt")).toDouble(), 1400.0);
+        backend.flushState();
+        Backend reloaded(dir.path() + "/config", dir.path() + "/state");
+        const QVariantMap reloadedProfile = reloaded.profileFor(alicePubkey);
+        QCOMPARE(reloadedProfile.value(QStringLiteral("displayName")).toString(), QStringLiteral("Alice"));
+        QCOMPARE(reloadedProfile.value(QStringLiteral("about")).toString(), QStringLiteral("Alice bio"));
+        QCOMPARE(reloadedProfile.value(QStringLiteral("createdAt")).toDouble(), 1400.0);
+    }
 
     void userTimelineFetchesOnlyThatAuthorsNotes() {
         using namespace nostr;
@@ -2212,6 +2275,109 @@ private slots:
         QCoreApplication::removeTranslator(&translator);
     }
 
+
+    void windowShowsProfileMetadataCosmetics() {
+        using namespace nostr;
+        FakeHttpServer server;
+        QVERIFY(server.listen());
+        const QByteArray avatarPng = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        server.addPage(QStringLiteral("/avatar.png"), avatarPng, QByteArrayLiteral("image/png"));
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray alice = keyOf('\x21');
+        const QString picture = server.url(QStringLiteral("/avatar.png"));
+        backend.ingestEvent(profileEvent(alice, "Alice", 1500, {
+            {QStringLiteral("nip05"), QStringLiteral("alice@example.test")},
+            {QStringLiteral("about"), QStringLiteral("Alice profile bio")},
+            {QStringLiteral("picture"), picture},
+            {QStringLiteral("website"), QStringLiteral("https://alice.example")}
+        }));
+        backend.ingestEvent(Event::createSigned(1, QStringLiteral("hello metadata"), {}, alice, 2000).toJson());
+        const QByteArray bob = keyOf('\x32');
+        backend.ingestEvent(profileEvent(bob, "Bob", 1200, {
+            {QStringLiteral("nip05"), QStringLiteral("_@bob.example")}
+        }));
+        backend.ingestEvent(Event::createSigned(1, QStringLiteral("older note"), {}, bob, 1500).toJson());
+        QCOMPARE(backend.noteCount(), 2);
+        backend.selectIndex(0);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *detailNip05 = item(window->contentItem(), "detailNip05");
+        QVERIFY(detailNip05);
+        QTRY_COMPARE(detailNip05->property("text").toString(), QStringLiteral("alice@example.test"));
+        QTRY_VERIFY(detailNip05->isVisible());
+        auto *badge = item(window->contentItem(), "detailNip05Badge");
+        QVERIFY(badge);
+        QTRY_VERIFY(badge->isVisible());
+        auto *detailAvatar = item(window->contentItem(), "detailAvatar");
+        QVERIFY(detailAvatar);
+        QCOMPARE(detailAvatar->property("source").toString(), picture);
+        QTRY_VERIFY(detailAvatar->property("imageLoaded").toBool());
+        auto *feedAvatar = item(window->contentItem(), "feedAvatar");
+        QVERIFY(feedAvatar);
+        QCOMPARE(feedAvatar->property("source").toString(), picture);
+        auto *feedHandle = item(window->contentItem(), "feedHandle");
+        QVERIFY(feedHandle);
+        QCOMPARE(feedHandle->property("text").toString(), QStringLiteral("alice@example.test"));
+
+        // P opens the author's profile with the full user metadata.
+        auto *profileDialog = window->findChild<QObject *>("profileDialog");
+        QVERIFY(profileDialog);
+        QTest::keyClick(window, 'P');
+        QTRY_VERIFY(profileDialog->property("opened").toBool());
+        auto *profileName = item(window->contentItem(), "profileName");
+        QVERIFY(profileName);
+        QTRY_COMPARE(profileName->property("text").toString(), QStringLiteral("Alice"));
+        auto *profileNip05 = item(window->contentItem(), "profileNip05");
+        QVERIFY(profileNip05);
+        QCOMPARE(profileNip05->property("text").toString(), QStringLiteral("alice@example.test"));
+        auto *profileAbout = item(window->contentItem(), "profileAbout");
+        QVERIFY(profileAbout);
+        QCOMPARE(profileAbout->property("text").toString(), QStringLiteral("Alice profile bio"));
+        auto *profileWebsite = item(window->contentItem(), "profileWebsite");
+        QVERIFY(profileWebsite);
+        QCOMPARE(profileWebsite->property("text").toString(), QStringLiteral("https://alice.example"));
+        auto *profileJoined = item(window->contentItem(), "profileJoined");
+        QVERIFY(profileJoined);
+        QTRY_VERIFY(profileJoined->isVisible());
+        QVERIFY(!profileJoined->property("text").toString().isEmpty());
+        auto *profileAvatar = item(window->contentItem(), "profileAvatar");
+        QVERIFY(profileAvatar);
+        QTRY_VERIFY(profileAvatar->property("imageLoaded").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!profileDialog->property("opened").toBool());
+
+        // A root-only NIP-05 name shows the domain, and a missing picture falls back to the initial.
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(backend.selectedIndex(), 1);
+        QTRY_COMPARE(detailNip05->property("text").toString(), QStringLiteral("bob.example"));
+        QTRY_COMPARE(detailAvatar->property("initial").toString(), QStringLiteral("B"));
+        QVERIFY(detailAvatar->property("source").toString().isEmpty());
+        QVERIFY(!detailAvatar->property("imageLoaded").toBool());
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
 
     void windowRendersAndOpensHashtags() {
         using namespace nostr;

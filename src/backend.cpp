@@ -940,6 +940,7 @@ void Backend::loadState() {
             if (!nostr::isValidPubkey(pubkey))
                 continue;
             Profile entry;
+            entry.createdAt = static_cast<qint64>(profile.value(QStringLiteral("created_at")).toDouble());
             entry.updatedAt = static_cast<qint64>(profile.value(QStringLiteral("updated_at")).toDouble());
             entry.name = profile.value(QStringLiteral("name")).toString();
             entry.displayName = profile.value(QStringLiteral("display_name")).toString();
@@ -1033,6 +1034,7 @@ void Backend::saveStateNow() {
     for (auto it = m_profiles.begin(); it != m_profiles.end(); ++it) {
         QJsonObject entry;
         entry.insert(QStringLiteral("pubkey"), it.key());
+        entry.insert(QStringLiteral("created_at"), it.value().createdAt);
         entry.insert(QStringLiteral("updated_at"), it.value().updatedAt);
         entry.insert(QStringLiteral("name"), it.value().name);
         entry.insert(QStringLiteral("display_name"), it.value().displayName);
@@ -1113,6 +1115,10 @@ QString Backend::displayName() const {
         return QString();
     const QString name = profileName(m_pubkey);
     return name.isEmpty() ? shortNpubFor(m_pubkey) : name;
+}
+
+QVariantMap Backend::identityProfile() const {
+    return profileMap(m_pubkey);
 }
 
 bool Backend::generateIdentity() {
@@ -1904,10 +1910,20 @@ void Backend::handleEventObject(const QJsonObject &object) {
 
 void Backend::ingestProfile(const nostr::Event &event) {
     const auto existing = m_profiles.constFind(event.pubkey);
-    if (existing != m_profiles.constEnd() && existing->updatedAt >= event.createdAt)
+    if (existing != m_profiles.constEnd() && existing->updatedAt >= event.createdAt) {
+        if (event.createdAt > 0 && (existing->createdAt == 0 || event.createdAt < existing->createdAt)) {
+            Profile older = *existing;
+            older.createdAt = event.createdAt;
+            m_profiles.insert(event.pubkey, older);
+            scheduleStateSave();
+        }
         return;
+    }
     const QJsonObject meta = QJsonDocument::fromJson(event.content.toUtf8()).object();
     Profile profile;
+    profile.createdAt = existing != m_profiles.constEnd() && existing->createdAt > 0
+                            ? existing->createdAt
+                            : event.createdAt;
     profile.updatedAt = event.createdAt;
     profile.name = meta.value(QStringLiteral("name")).toString();
     profile.displayName = meta.value(QStringLiteral("display_name")).toString();
@@ -2139,6 +2155,37 @@ QString Backend::profileName(const QString &pubkey) const {
     return QString();
 }
 
+QVariantMap Backend::profileMap(const QString &pubkey) const {
+    QVariantMap map;
+    const QString key = pubkey.trimmed().toLower();
+    if (!nostr::isValidPubkey(key))
+        return map;
+    const auto it = m_profiles.constFind(key);
+    const bool hasProfile = it != m_profiles.constEnd();
+    const Profile profile = hasProfile ? *it : Profile{};
+    const QString name = profileName(key);
+    const QString display = name.isEmpty() ? shortNpubFor(key) : name;
+    const QString picture = isHttpUrl(profile.picture) ? profile.picture.trimmed() : QString();
+    const QString website = isHttpUrl(profile.website) ? profile.website.trimmed() : QString();
+    map.insert(QStringLiteral("pubkey"), key);
+    map.insert(QStringLiteral("npub"), npubFor(key));
+    map.insert(QStringLiteral("shortNpub"), shortNpubFor(key));
+    map.insert(QStringLiteral("name"), profile.name);
+    map.insert(QStringLiteral("displayName"), display);
+    map.insert(QStringLiteral("author"), display);
+    map.insert(QStringLiteral("initial"), initialFor(display));
+    map.insert(QStringLiteral("avatar"), picture);
+    map.insert(QStringLiteral("nip05"), profile.nip05.trimmed());
+    map.insert(QStringLiteral("about"), profile.about.trimmed());
+    map.insert(QStringLiteral("website"), website);
+    map.insert(QStringLiteral("createdAt"), static_cast<double>(profile.createdAt));
+    map.insert(QStringLiteral("updatedAt"), static_cast<double>(profile.updatedAt));
+    map.insert(QStringLiteral("followed"), m_follows.contains(key));
+    map.insert(QStringLiteral("own"), key == m_pubkey);
+    map.insert(QStringLiteral("hasProfile"), hasProfile);
+    return map;
+}
+
 QString Backend::initialFor(const QString &name) {
     const QString trimmed = name.trimmed();
     return trimmed.isEmpty() ? QStringLiteral("?") : trimmed.left(1).toUpper();
@@ -2158,6 +2205,22 @@ QString Backend::shortNpubFor(const QString &pubkey) const {
 
 QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     QVariantMap map;
+    const auto addProfileMetadata = [this, &map](const QString &pubkey) {
+        const auto it = m_profiles.constFind(pubkey);
+        if (it == m_profiles.constEnd()) {
+            map.insert(QStringLiteral("avatar"), QString());
+            map.insert(QStringLiteral("nip05"), QString());
+            map.insert(QStringLiteral("about"), QString());
+            map.insert(QStringLiteral("website"), QString());
+            map.insert(QStringLiteral("profileCreatedAt"), 0.0);
+            return;
+        }
+        map.insert(QStringLiteral("avatar"), isHttpUrl(it->picture) ? it->picture.trimmed() : QString());
+        map.insert(QStringLiteral("nip05"), it->nip05.trimmed());
+        map.insert(QStringLiteral("about"), it->about.trimmed());
+        map.insert(QStringLiteral("website"), isHttpUrl(it->website) ? it->website.trimmed() : QString());
+        map.insert(QStringLiteral("profileCreatedAt"), static_cast<double>(it->createdAt));
+    };
     if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
         const PrivateNote privateNote = decryptPrivateNote(event);
         const QString sender = !privateNote.sender.isEmpty()
@@ -2193,7 +2256,7 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
         map.insert(QStringLiteral("links"), privateNote.locked ? QStringList{} : extractHttpUrls(content));
         map.insert(QStringLiteral("author"), display);
         map.insert(QStringLiteral("initial"), initialFor(display));
-        map.insert(QStringLiteral("avatar"), sender.isEmpty() ? QString() : m_profiles.value(sender).picture);
+        addProfileMetadata(sender);
         map.insert(QStringLiteral("followed"), !sender.isEmpty() && m_follows.contains(sender));
         map.insert(QStringLiteral("own"), sender == m_pubkey);
         map.insert(QStringLiteral("replyTo"), QStringList{});
@@ -2220,7 +2283,7 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     map.insert(QStringLiteral("links"), extractHttpUrls(event.content));
     map.insert(QStringLiteral("author"), display);
     map.insert(QStringLiteral("initial"), initialFor(display));
-    map.insert(QStringLiteral("avatar"), m_profiles.value(event.pubkey).picture);
+    addProfileMetadata(event.pubkey);
     map.insert(QStringLiteral("followed"), m_follows.contains(event.pubkey));
     map.insert(QStringLiteral("own"), event.pubkey == m_pubkey);
     map.insert(QStringLiteral("encrypted"), false);
@@ -2708,6 +2771,10 @@ QString Backend::noteFor(const QString &id) const {
     if (!nostr::isValidEventId(id))
         return {};
     return nostr::encodeNote(nostr::hexToBytes(id.toLower()));
+}
+
+QVariantMap Backend::profileFor(const QString &pubkey) const {
+    return profileMap(pubkey);
 }
 
 QString Backend::shortKey(const QString &text) const {
