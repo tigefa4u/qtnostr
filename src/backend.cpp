@@ -20,6 +20,16 @@
 #include <algorithm>
 #include <functional>
 
+struct NostrMention {
+    QString uri;
+    QString hrp;
+    QByteArray eventId;
+    QByteArray pubkey;
+    QStringList relays;
+    int kind = -1;
+    bool valid = false;
+};
+
 namespace {
 
 constexpr int kNoteKind = 1;
@@ -95,35 +105,31 @@ const QRegularExpression &urlPattern() {
 
 const QRegularExpression &richPattern() {
     static const QRegularExpression pattern(
-        QStringLiteral("(https?://[^\\s<>\"']+)|(nostr:[A-Za-z0-9]+)"),
+        QStringLiteral("(https?://[^\\s<>\"']+)|(nostr:[A-Za-z0-9]+)|(@?(?:npub|nprofile|note|nevent|naddr|nrelay)1[02-9ac-hj-np-z]+)"),
         QRegularExpression::CaseInsensitiveOption);
     return pattern;
 }
 
-struct NostrMention {
-    QString uri;
-    QString hrp;
-    QByteArray eventId;
-    QByteArray pubkey;
-    QStringList relays;
-    int kind = -1;
-    bool valid = false;
-};
+QString nostrToken(const QRegularExpressionMatch &match) {
+    return !match.captured(2).isEmpty() ? match.captured(2) : match.captured(3);
+}
 
 QString defaultNostrLabel(const NostrMention &mention);
 
 NostrMention parseNostrMention(const QString &token) {
     NostrMention mention;
-    if (!token.startsWith(QLatin1String("nostr:"), Qt::CaseInsensitive))
-        return mention;
-    const QString encoded = token.mid(6).trimmed();
+    QString encoded = token.trimmed();
+    if (encoded.startsWith(QLatin1Char('@')))
+        encoded = encoded.mid(1).trimmed();
+    if (encoded.startsWith(QLatin1String("nostr:"), Qt::CaseInsensitive))
+        encoded = encoded.mid(6).trimmed();
     if (encoded.isEmpty())
         return mention;
     const nostr::Entity entity = nostr::decodeBech32(encoded);
     if (!entity.valid || entity.hrp == QLatin1String("nsec")
         || entity.hrp == QLatin1String("hex") || entity.hrp == QLatin1String("hex64"))
         return mention;
-    mention.uri = token;
+    mention.uri = QStringLiteral("nostr:") + encoded.toLower();
     mention.hrp = entity.hrp;
     mention.eventId = entity.eventId;
     mention.pubkey = entity.pubkey;
@@ -147,9 +153,11 @@ QList<NostrMention> mentionsIn(const QString &content) {
     auto matches = richPattern().globalMatch(content);
     while (matches.hasNext()) {
         const QRegularExpressionMatch match = matches.next();
-        if (!match.captured(1).isEmpty() || !nostrMentionBoundary(content, match.capturedStart()))
+        const QString token = nostrToken(match);
+        if (!match.captured(1).isEmpty() || token.isEmpty()
+            || !nostrMentionBoundary(content, match.capturedStart()))
             continue;
-        const NostrMention mention = parseNostrMention(match.captured(2));
+        const NostrMention mention = parseNostrMention(token);
         if (!mention.valid || seen.contains(mention.uri))
             continue;
         seen.insert(mention.uri);
@@ -158,19 +166,22 @@ QList<NostrMention> mentionsIn(const QString &content) {
     return mentions;
 }
 
-QString readableNoteText(const QString &content) {
+QString readableNoteText(const QString &content,
+                         const std::function<QString(const NostrMention &)> &labelFor = {}) {
     QString out;
     qsizetype last = 0;
     auto matches = richPattern().globalMatch(content);
     while (matches.hasNext()) {
         const QRegularExpressionMatch match = matches.next();
-        if (!match.captured(1).isEmpty() || !nostrMentionBoundary(content, match.capturedStart()))
+        const QString token = nostrToken(match);
+        if (!match.captured(1).isEmpty() || token.isEmpty()
+            || !nostrMentionBoundary(content, match.capturedStart()))
             continue;
-        const NostrMention mention = parseNostrMention(match.captured(2));
+        const NostrMention mention = parseNostrMention(token);
         if (!mention.valid)
             continue;
         out += content.mid(last, match.capturedStart() - last);
-        out += defaultNostrLabel(mention);
+        out += labelFor ? labelFor(mention) : defaultNostrLabel(mention);
         last = match.capturedEnd();
     }
     out += content.mid(last);
@@ -535,9 +546,10 @@ QString styledNoteContent(const QString &content,
             last = end;
             continue;
         }
-        if (!nostrMentionBoundary(content, start))
+        const QString token = nostrToken(match);
+        if (token.isEmpty() || !nostrMentionBoundary(content, start))
             continue;
-        const NostrMention mention = parseNostrMention(raw);
+        const NostrMention mention = parseNostrMention(token);
         if (!mention.valid)
             continue;
         const qsizetype end = match.capturedEnd();
@@ -1238,11 +1250,23 @@ void Backend::scheduleMetadataRequest() {
 
 void Backend::requestUnknownProfiles() {
     QJsonArray authors;
-    for (const QVariant &value : m_notes) {
-        const QString pubkey = value.toMap().value(QStringLiteral("pubkey")).toString();
-        if (pubkey.isEmpty() || m_profiles.contains(pubkey) || authors.contains(QJsonValue(pubkey)))
-            continue;
+    QSet<QString> requested;
+    const auto addAuthor = [&](const QString &pubkey) {
+        if (pubkey.isEmpty() || m_profiles.contains(pubkey) || requested.contains(pubkey))
+            return;
+        requested.insert(pubkey);
         authors.append(pubkey);
+    };
+    for (const QVariant &value : m_notes) {
+        const QVariantMap note = value.toMap();
+        addAuthor(note.value(QStringLiteral("pubkey")).toString());
+        if (note.value(QStringLiteral("locked")).toBool())
+            continue;
+        for (const NostrMention &mention : mentionsIn(note.value(QStringLiteral("content")).toString())) {
+            if ((mention.hrp == QLatin1String("npub") || mention.hrp == QLatin1String("nprofile"))
+                && mention.pubkey.size() == 32)
+                addAuthor(nostr::bytesToHex(mention.pubkey));
+        }
     }
     if (authors.isEmpty())
         return;
@@ -1335,26 +1359,30 @@ QVariantList Backend::noteReferences(const QString &content) const {
     return references;
 }
 
+QString Backend::mentionLabel(const NostrMention &mention) const {
+    if ((mention.hrp == QLatin1String("npub") || mention.hrp == QLatin1String("nprofile"))
+        && mention.pubkey.size() == 32) {
+        const QString pubkey = nostr::bytesToHex(mention.pubkey);
+        const QString name = profileName(pubkey);
+        if (!name.isEmpty())
+            return QLatin1Char('@') + name;
+        return QLatin1Char('@') + shortenEntity(nostr::encodeNpub(mention.pubkey));
+    }
+    if ((mention.hrp == QLatin1String("note") || mention.hrp == QLatin1String("nevent"))
+        && mention.eventId.size() == 32) {
+        const auto it = m_events.constFind(nostr::bytesToHex(mention.eventId));
+        if (it != m_events.constEnd() && it->kind == kNoteKind) {
+            const QString name = profileName(it->pubkey);
+            if (!name.isEmpty())
+                return QChar(0x2197) + QStringLiteral(" ") + name;
+        }
+    }
+    return defaultNostrLabel(mention);
+}
+
 QString Backend::richContentFor(const QString &content) const {
     return styledNoteContent(content, [this](const NostrMention &mention) {
-        if ((mention.hrp == QLatin1String("npub") || mention.hrp == QLatin1String("nprofile"))
-            && mention.pubkey.size() == 32) {
-            const QString pubkey = nostr::bytesToHex(mention.pubkey);
-            const QString name = profileName(pubkey);
-            if (!name.isEmpty())
-                return QLatin1Char('@') + name;
-            return QLatin1Char('@') + shortenEntity(nostr::encodeNpub(mention.pubkey));
-        }
-        if ((mention.hrp == QLatin1String("note") || mention.hrp == QLatin1String("nevent"))
-            && mention.eventId.size() == 32) {
-            const auto it = m_events.constFind(nostr::bytesToHex(mention.eventId));
-            if (it != m_events.constEnd() && it->kind == kNoteKind) {
-                const QString name = profileName(it->pubkey);
-                if (!name.isEmpty())
-                    return QChar(0x2197) + QStringLiteral(" ") + name;
-            }
-        }
-        return defaultNostrLabel(mention);
+        return mentionLabel(mention);
     });
 }
 
@@ -1374,7 +1402,7 @@ void Backend::openNostrUri(const QString &uri) {
             }
         }
     }
-    const QUrl external(QStringLiteral("https://njump.me/nostr:") + uri.mid(6).trimmed().toLower());
+    const QUrl external(QStringLiteral("https://njump.me/") + mention.uri);
     if (!external.isValid() || !QDesktopServices::openUrl(external))
         setError(tr("Couldn't open the link."));
 }
@@ -1854,7 +1882,11 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
                    static_cast<double>(privateNote.createdAt > 0 ? privateNote.createdAt : event.createdAt));
         map.insert(QStringLiteral("content"), content);
         map.insert(QStringLiteral("preview"),
-                   privateNote.locked ? content : readableNoteText(content));
+                   privateNote.locked
+                       ? content
+                       : readableNoteText(content, [this](const NostrMention &mention) {
+                             return mentionLabel(mention);
+                         }));
         map.insert(QStringLiteral("richContent"),
                    privateNote.locked ? escapeHtmlWithBreaks(content) : richContentFor(content));
         map.insert(QStringLiteral("references"),
@@ -1880,7 +1912,10 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     map.insert(QStringLiteral("pubkey"), event.pubkey);
     map.insert(QStringLiteral("createdAt"), static_cast<double>(event.createdAt));
     map.insert(QStringLiteral("content"), event.content);
-    map.insert(QStringLiteral("preview"), readableNoteText(event.content));
+    map.insert(QStringLiteral("preview"),
+               readableNoteText(event.content, [this](const NostrMention &mention) {
+                   return mentionLabel(mention);
+               }));
     map.insert(QStringLiteral("richContent"), richContentFor(event.content));
     map.insert(QStringLiteral("references"), noteReferences(event.content));
     const QVariantList media = noteMedia(event.tags, event.content);

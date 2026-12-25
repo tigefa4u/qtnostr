@@ -16,6 +16,7 @@
 #include "relaypool.h"
 
 class QNetworkReply;
+struct NostrMention;
 
 // The window's state and work: one Nostr identity, its follows, the notes
 // fetched from relays, profiles, and publishing notes or contact lists.
@@ -195,6 +196,7 @@ private:
     void finishContactPublish(bool ok, const QString &message);
     void handleContactTimeout();
     QString profileName(const QString &pubkey) const;
+    QString mentionLabel(const NostrMention &mention) const;
     QString shortNpubFor(const QString &pubkey) const;
     static QString initialFor(const QString &name);
     QString relayErrorText(const QString &input, QUrl *normalized) const;

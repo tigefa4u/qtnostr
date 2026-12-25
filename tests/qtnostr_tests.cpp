@@ -872,6 +872,66 @@ private slots:
                  QStringLiteral("Fetched reference body."));
     }
 
+    void mentionNamesAreFetchedAndRendered() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32'), carol = keyOf('\x43');
+        const QString bobPubkey = pubkeyOf(bob), carolPubkey = pubkeyOf(carol);
+        const QString bobNpub = encodeNpub(hexToBytes(bobPubkey));
+        const QString carolNpub = encodeNpub(hexToBytes(carolPubkey));
+        const Event note = Event::createSigned(
+            1, QStringLiteral("Nah @%1, meet %2 and nostr:%1").arg(bobNpub, carolNpub), {}, alice, 2000);
+        relay.sendEvent(note.toJson());
+        QTRY_COMPARE(backend.noteCount(), 1);
+
+        const auto requestedAuthors = [&relay](const QString &pubkey) {
+            for (const QJsonArray &array : relay.received) {
+                if (array.size() < 3 || array.at(0).toString() != QLatin1String("REQ"))
+                    continue;
+                for (const QJsonValue &author : array.at(2).toObject().value(QStringLiteral("authors")).toArray()) {
+                    if (author.toString() == pubkey)
+                        return true;
+                }
+            }
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(requestedAuthors(bobPubkey), 5000);
+        QVERIFY(requestedAuthors(carolPubkey));
+
+        QString metaSub;
+        for (const QJsonArray &array : relay.received) {
+            if (array.size() < 3 || array.at(0).toString() != QLatin1String("REQ"))
+                continue;
+            const QJsonArray authors = array.at(2).toObject().value(QStringLiteral("authors")).toArray();
+            if (authors.contains(QJsonValue(bobPubkey)) && authors.contains(QJsonValue(carolPubkey)))
+                metaSub = array.at(1).toString();
+        }
+        QVERIFY(!metaSub.isEmpty());
+        relay.sendEvent(profileEvent(bob, "Bob", 1000), metaSub);
+        relay.sendEvent(profileEvent(carol, "Carol", 1000), metaSub);
+
+        QTRY_VERIFY_WITH_TIMEOUT(
+            backend.selectedNote().value(QStringLiteral("richContent")).toString().contains(QStringLiteral(">@Bob</a>")),
+            5000);
+        const QString rich = backend.selectedNote().value(QStringLiteral("richContent")).toString();
+        QCOMPARE(rich.count(QStringLiteral(">@Bob</a>")), 2);
+        QCOMPARE(rich.count(QStringLiteral(">@Carol</a>")), 1);
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"nostr:%1\">@Bob</a>").arg(bobNpub)));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"nostr:%1\">@Carol</a>").arg(carolNpub)));
+        const QString preview = backend.selectedNote().value(QStringLiteral("preview")).toString();
+        QVERIFY(preview.contains(QStringLiteral("@Bob")));
+        QVERIFY(preview.contains(QStringLiteral("@Carol")));
+        QVERIFY(!preview.contains(QStringLiteral("npub1")));
+    }
+
     void linkPreviewsUseOpenGraphMetadata() {
         using namespace nostr;
         FakeHttpServer server;
