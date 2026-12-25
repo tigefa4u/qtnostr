@@ -676,10 +676,25 @@ private slots:
 
         // The extended 6-byte length prefix covers plaintexts over 65535 bytes.
         const QString longText(65536, QLatin1Char('a'));
-        QVERIFY(nip44Encrypt(longText, sec1, pub2, &payload));
+        QVERIFY(nip44Encrypt(longText, sec1, pub2, &payload, nonce));
+        QCOMPARE(QString::fromLatin1(QCryptographicHash::hash(payload.toUtf8(), QCryptographicHash::Sha256).toHex()),
+                 QStringLiteral("b7b4edb36ba92e267d322d56d9aebc22e7fa96ff52e3c12adc07f07a43cbc616"));
         QVERIFY(nip44Decrypt(payload, sec2, pub1, &plain));
         QCOMPARE(plain.size(), 65536);
         QVERIFY(plain == longText);
+
+        // Intermediate plaintext sizes must follow NIP-44's chunked padding,
+        // not just round-trip against the same padding calculation.
+        for (int length : {32, 33, 34, 64, 65, 256, 257, 1700, 65535}) {
+            const QString text(length, QLatin1Char('a'));
+            QVERIFY(nip44Encrypt(text, sec1, pub2, &payload, nonce));
+            QVERIFY(nip44Decrypt(payload, sec2, pub1, &plain));
+            QCOMPARE(plain, text);
+        }
+        const QString referenceMedium(1700, QLatin1Char('a'));
+        QVERIFY(nip44Encrypt(referenceMedium, sec1, pub2, &payload, nonce));
+        QCOMPARE(QString::fromLatin1(QCryptographicHash::hash(payload.toUtf8(), QCryptographicHash::Sha256).toHex()),
+                 QStringLiteral("b5d9da7af826462f04e0b9775a93f457708cbdf75af6f438eaf2244890b71fa4"));
 
         // NIP-04 uses AES-256-CBC with the raw shared x coordinate as key.
         QString dm;

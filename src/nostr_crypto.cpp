@@ -704,12 +704,13 @@ quint64 calcPaddedLen(quint64 len) {
     if (len <= 32)
         return 32;
     quint64 nextPower = 1;
-    while (nextPower < len - 1)
+    while (nextPower <= len - 1) {
+        if (nextPower > (std::numeric_limits<quint64>::max() >> 1))
+            return 0;
         nextPower <<= 1;
-    if (nextPower > (std::numeric_limits<quint64>::max() >> 1))
-        return 0;
-    const quint64 chunk = nextPower / 8;
-    return len <= 32 + chunk * 7 ? nextPower : nextPower * 2;
+    }
+    const quint64 chunk = nextPower <= 256 ? 32 : nextPower / 8;
+    return chunk * ((len - 1) / chunk + 1);
 }
 
 QByteArray nip44ConversationKey(const QByteArray &seckey, const QByteArray &pubkey32) {
