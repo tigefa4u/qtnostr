@@ -21,6 +21,7 @@ ColumnLayout {
 
     readonly property var mediaItems: note && note.media !== undefined ? note.media : []
     readonly property var referenceItems: note && note.references !== undefined ? note.references : []
+    readonly property var linkPreviewItems: note && note.linkPreviews !== undefined ? note.linkPreviews : []
     readonly property string htmlText: note && note.richContent !== undefined ? note.richContent : ""
 
     spacing: Math.round(12 * scaleFactor)
@@ -96,6 +97,110 @@ ColumnLayout {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
                 onClicked: backend.openNostrUri(referenceCard.reference.uri || "")
+            }
+        }
+    }
+
+    Repeater {
+        model: root.linkPreviewItems
+        delegate: Rectangle {
+            id: linkPreviewCard
+            objectName: "linkPreviewCard"
+
+            property var preview: modelData
+            property bool imageFailed: false
+
+            Layout.fillWidth: true
+            Layout.preferredHeight: previewColumn.implicitHeight + 20
+            color: root.panelColor
+            border.color: root.lineColor
+            border.width: 1
+
+            ColumnLayout {
+                id: previewColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                anchors.topMargin: 10
+                spacing: 6
+
+                Rectangle {
+                    visible: linkPreviewCard.preview.image !== "" && !linkPreviewCard.imageFailed
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: visible ? Math.round(220 * root.scaleFactor) : 0
+                    color: root.panelColor
+                    border.color: root.lineColor
+                    border.width: 1
+                    clip: true
+
+                    Image {
+                        id: linkPreviewImage
+                        objectName: "linkPreviewImage"
+                        anchors.fill: parent
+                        anchors.margins: 1
+                        source: linkPreviewCard.preview.image || ""
+                        asynchronous: true
+                        cache: true
+                        fillMode: Image.PreserveAspectFit
+                        sourceSize.width: Math.max(320, Math.round(800 * root.scaleFactor))
+                        onStatusChanged: {
+                            if (status === Image.Error)
+                                linkPreviewCard.imageFailed = true
+                        }
+                    }
+                }
+
+                PlainLabel {
+                    visible: (linkPreviewCard.preview.siteName || "") !== ""
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    text: linkPreviewCard.preview.siteName || ""
+                    color: root.accentColor
+                    font.bold: true
+                    font.letterSpacing: 0.5
+                    font.pixelSize: Math.max(10, Math.round(11 * root.scaleFactor))
+                }
+                PlainLabel {
+                    objectName: "linkPreviewTitle"
+                    visible: (linkPreviewCard.preview.title || "") !== ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    text: linkPreviewCard.preview.title || ""
+                    color: root.textColor
+                    font.bold: true
+                    font.pixelSize: Math.max(13, Math.round(15 * root.scaleFactor))
+                    lineHeight: 1.15
+                }
+                PlainLabel {
+                    objectName: "linkPreviewDescription"
+                    visible: (linkPreviewCard.preview.description || "") !== ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
+                    text: linkPreviewCard.preview.description || ""
+                    color: root.mutedColor
+                    font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+                    lineHeight: 1.2
+                }
+                PlainLabel {
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                    text: linkPreviewCard.preview.url || ""
+                    color: root.mutedColor
+                    font.pixelSize: Math.max(9, Math.round(10 * root.scaleFactor))
+                }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                preventStealing: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: backend.openUrl(linkPreviewCard.preview.url || "")
             }
         }
     }

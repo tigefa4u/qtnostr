@@ -418,6 +418,79 @@ private:
     QHash<QTcpSocket *, bool> m_handshaken;
 };
 
+class FakeHttpServer : public QObject {
+    Q_OBJECT
+
+public:
+    explicit FakeHttpServer(QObject *parent = nullptr) : QObject(parent) {
+        connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *socket = m_server.nextPendingConnection()) {
+                m_buffers.insert(socket, {});
+                connect(socket, &QTcpSocket::readyRead, this, [this, socket] {
+                    QByteArray &buffer = m_buffers[socket];
+                    buffer += socket->readAll();
+                    const int headerEnd = buffer.indexOf("\r\n\r\n");
+                    if (headerEnd < 0)
+                        return;
+                    const int lineEnd = buffer.indexOf('\n');
+                    const QByteArray firstLine = buffer.left(lineEnd < 0 ? buffer.size() : lineEnd).trimmed();
+                    const QList<QByteArray> parts = firstLine.split(' ');
+                    const QString path = parts.size() > 1 ? QString::fromLatin1(parts.at(1)) : QStringLiteral("/");
+                    m_requests << path;
+                    const Response response = m_responses.value(path);
+                    QByteArray wire = "HTTP/1.1 " + QByteArray::number(response.status) + " " + response.reason
+                                      + "\r\n";
+                    for (const auto &header : response.headers)
+                        wire += header.first + ": " + header.second + "\r\n";
+                    wire += "Content-Length: " + QByteArray::number(response.body.size())
+                            + "\r\nConnection: close\r\n\r\n";
+                    wire += response.body;
+                    buffer.clear();
+                    socket->write(wire);
+                    socket->flush();
+                    socket->disconnectFromHost();
+                });
+                connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            }
+        });
+    }
+
+    bool listen() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    QString url(const QString &path) const {
+        return QStringLiteral("http://127.0.0.1:%1%2").arg(m_server.serverPort()).arg(path);
+    }
+    void addPage(const QString &path, const QByteArray &body,
+                 const QByteArray &contentType = "text/html; charset=utf-8") {
+        Response response;
+        response.status = 200;
+        response.reason = "OK";
+        response.headers << qMakePair(QByteArray("Content-Type"), contentType);
+        response.body = body;
+        m_responses.insert(path, response);
+    }
+    void addRedirect(const QString &path, const QString &location) {
+        Response response;
+        response.status = 302;
+        response.reason = "Found";
+        response.headers << qMakePair(QByteArray("Location"), location.toUtf8());
+        m_responses.insert(path, response);
+    }
+    QStringList requests() const { return m_requests; }
+
+private:
+    struct Response {
+        int status = 404;
+        QByteArray reason = "Not Found";
+        QList<QPair<QByteArray, QByteArray>> headers;
+        QByteArray body;
+    };
+
+    QTcpServer m_server;
+    QHash<QString, Response> m_responses;
+    QHash<QTcpSocket *, QByteArray> m_buffers;
+    QStringList m_requests;
+};
+
 void typeText(QWindow *window, const QString &text) {
     for (const QChar ch : text) {
         const Qt::Key key = ch == QLatin1Char(' ') ? Qt::Key_Space : static_cast<Qt::Key>(ch.toUpper().unicode());
@@ -781,6 +854,79 @@ private slots:
         QCOMPARE(references.first().toMap().value(QStringLiteral("author")).toString(), QStringLiteral("Bob"));
         QCOMPARE(references.first().toMap().value(QStringLiteral("content")).toString(),
                  QStringLiteral("Fetched reference body."));
+    }
+
+    void linkPreviewsUseOpenGraphMetadata() {
+        using namespace nostr;
+        FakeHttpServer server;
+        QVERIFY(server.listen());
+        server.addPage("/article",
+                       R"HTML(<!doctype html>
+<html><head>
+<title>Fallback title</title>
+<meta content="Example &amp; Co" property='og:site_name'>
+<meta property="og:title" content="A &quot;great&quot; note &amp; friends">
+<meta name="description" content="Fallback description">
+<meta property="og:description" content="Line one &amp; line two">
+<meta property="og:image" content="images/card.png">
+</head><body>article body</body></html>)HTML");
+        server.addRedirect("/go", "/article");
+
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        const Event note = Event::createSigned(
+            1, QStringLiteral("Read %1").arg(server.url("/go")), {}, keyOf('\x21'), 1000);
+        backend.ingestEvent(note.toJson());
+        QTRY_VERIFY(!backend.selectedNote().value(QStringLiteral("linkPreviews")).toList().isEmpty());
+        const QVariantList previews = backend.selectedNote().value(QStringLiteral("linkPreviews")).toList();
+        QCOMPARE(previews.size(), 1);
+        const QVariantMap preview = previews.first().toMap();
+        QCOMPARE(preview.value(QStringLiteral("url")).toString(), server.url("/go"));
+        QCOMPARE(preview.value(QStringLiteral("title")).toString(),
+                 QStringLiteral("A \"great\" note & friends"));
+        QCOMPARE(preview.value(QStringLiteral("description")).toString(),
+                 QStringLiteral("Line one & line two"));
+        QCOMPARE(preview.value(QStringLiteral("image")).toString(), server.url("/images/card.png"));
+        QCOMPARE(preview.value(QStringLiteral("siteName")).toString(), QStringLiteral("Example & Co"));
+        QVERIFY(server.requests().contains("/go"));
+        QVERIFY(server.requests().contains("/article"));
+
+        // The preview is cached to disk and not fetched again after a reload.
+        backend.flushState();
+        const int requestCount = server.requests().size();
+        {
+            Backend reloaded(dir.path() + "/config", dir.path() + "/state");
+            reloaded.start();
+            QCOMPARE(reloaded.selectedNote().value(QStringLiteral("linkPreviews")).toList().size(), 1);
+            QTest::qWait(500);
+            QCOMPARE(server.requests().size(), requestCount);
+        }
+
+        // A page without Open Graph gets no card, and direct media links are
+        // shown as media rather than fetched as pages.
+        server.addPage("/plain",
+                       "<html><head><title>Plain title</title>"
+                       "<meta name=\"description\" content=\"Plain description\">"
+                       "</head><body></body></html>");
+        server.addPage("/direct.png",
+                       "<html><head><meta property=\"og:title\" content=\"Nope\"></head></html>");
+        const Event second = Event::createSigned(
+            1, QStringLiteral("Plain %1 and %2").arg(server.url("/plain"), server.url("/direct.png")),
+            {}, keyOf('\x21'), 3000);
+        backend.ingestEvent(second.toJson());
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("content")).toString(), second.content);
+        QTRY_VERIFY(server.requests().contains("/plain"));
+        QTest::qWait(500);
+        QVERIFY(backend.selectedNote().value(QStringLiteral("linkPreviews")).toList().isEmpty());
+        QVERIFY(!server.requests().contains("/direct.png"));
+        backend.selectIndex(1);
+        backend.selectIndex(0);
+        QTest::qWait(400);
+        QCOMPARE(server.requests().count("/plain"), 1);
     }
 
     void privateNotesDecryptForTheirIdentityOnly() {
@@ -1650,6 +1796,67 @@ private slots:
         const QString rich = bodyText->property("text").toString();
         QVERIFY(rich.contains(QStringLiteral("\u2197 Bob</a>")));
         QVERIFY(!rich.contains(QStringLiteral(">nostr:")));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowRendersOpenGraphLinkPreview() {
+        using namespace nostr;
+        FakeHttpServer server;
+        QVERIFY(server.listen());
+        const QByteArray png = QByteArray::fromBase64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        server.addPage("/og.png", png, "image/png");
+        server.addPage("/article",
+                       "<html><head>"
+                       "<meta property=\"og:site_name\" content=\"Noscat\">"
+                       "<meta property=\"og:title\" content=\"Noscat: like netcat\">"
+                       "<meta property=\"og:description\" content=\"Devices in one private mesh.\">"
+                       "<meta property=\"og:image\" content=\"/og.png\">"
+                       "</head></html>");
+
+        QTemporaryDir dir;
+        QVERIFY(QDir().mkpath(dir.path() + "/config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        const Event note = Event::createSigned(
+            1, QStringLiteral("Read %1").arg(server.url("/article")), {}, keyOf('\x21'), 1000);
+        backend.ingestEvent(note.toJson());
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QTRY_VERIFY(item(window->contentItem(), "linkPreviewCard") != nullptr);
+        auto *card = item(window->contentItem(), "linkPreviewCard");
+        QVERIFY(card);
+        QCOMPARE(card->property("preview").toMap().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Noscat: like netcat"));
+        auto *title = item(window->contentItem(), "linkPreviewTitle");
+        auto *description = item(window->contentItem(), "linkPreviewDescription");
+        auto *image = item(window->contentItem(), "linkPreviewImage");
+        QVERIFY(title);
+        QVERIFY(description);
+        QVERIFY(image);
+        QTRY_COMPARE(title->property("text").toString(), QStringLiteral("Noscat: like netcat"));
+        QCOMPARE(description->property("text").toString(), QStringLiteral("Devices in one private mesh."));
+        QTRY_COMPARE_WITH_TIMEOUT(image->property("status").toInt(), 1, 5000);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

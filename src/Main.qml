@@ -123,6 +123,7 @@ ApplicationWindow {
     readonly property bool singleKeys: !anyDialog && !help.opened
     readonly property var selected: backend.selectedNote
     readonly property bool composeDirty: composeField.text.trim().length > 0
+    property string lastSelectedNoteId: ""
 
     onClosing: function(close) {
         if (backend.publishing) {
@@ -199,8 +200,12 @@ ApplicationWindow {
     Connections {
         target: backend
         function onSelectionChanged() {
-            detailFlick.contentY = 0
-            readingFlick.contentY = 0
+            var noteId = backend.selectedNote && backend.selectedNote.id ? backend.selectedNote.id : ""
+            if (noteId !== win.lastSelectedNoteId) {
+                win.lastSelectedNoteId = noteId
+                detailFlick.contentY = 0
+                readingFlick.contentY = 0
+            }
             if (backend.selectedIndex >= 0)
                 noteList.positionViewAtIndex(backend.selectedIndex, ListView.Contain)
         }

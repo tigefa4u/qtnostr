@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
+#include <QNetworkAccessManager>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -13,6 +14,8 @@
 #include "nostr_crypto.h"
 #include "nostr_event.h"
 #include "relaypool.h"
+
+class QNetworkReply;
 
 // The window's state and work: one Nostr identity, its follows, the notes
 // fetched from relays, profiles, and publishing notes or contact lists.
@@ -133,6 +136,13 @@ private:
         QString content;
         QList<QStringList> tags;
     };
+    struct LinkPreview {
+        QString url;
+        QString title;
+        QString description;
+        QString image;
+        QString siteName;
+    };
     enum class Flash { None, Published, Following, Unfollowed, IdentityCreated, IdentityImported, ReadOnlyImported, LoggedOut, Copied };
 
     void loadConfig();
@@ -153,6 +163,11 @@ private:
     bool isReferencedEvent(const QString &id) const;
     QVariantList noteReferences(const QString &content) const;
     QString richContentFor(const QString &content) const;
+    void scheduleLinkPreviewRequest();
+    void requestLinkPreviews();
+    void fetchLinkPreview(const QString &url);
+    void clearLinkPreviewRequests();
+    QVariantList noteLinkPreviews(const QString &content, const QVariantList &media) const;
 
     void inflatePublishedNote();
     void cancelPendingOperations();
@@ -192,6 +207,9 @@ private:
     QHash<QString, nostr::Event> m_events;
     QHash<QString, Profile> m_profiles;
     QHash<QString, ContactState> m_contacts;
+    QHash<QString, LinkPreview> m_linkPreviews;
+    QHash<QString, QNetworkReply *> m_linkReplies;
+    QSet<QString> m_linkAttempted;
     mutable QHash<QString, QString> m_shortNpubCache;
 
     QList<QStringList> m_contactTags;
@@ -242,8 +260,10 @@ private:
     QTimer m_loadingTimer;
     QTimer m_metaTimer;
     QTimer m_refTimer;
+    QTimer m_linkTimer;
     QTimer m_flashTimer;
     QTimer m_publishTimer;
     QTimer m_contactTimer;
+    QNetworkAccessManager m_network;
 };
 

@@ -11,6 +11,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -34,6 +36,9 @@ constexpr int kPrivateFeedLimit = 100;
 constexpr int kSentDmLimit = 50;
 constexpr int kMaxEvents = 2000;
 constexpr int kMaxMediaPerNote = 8;
+constexpr int kMaxLinkPreviewsPerNote = 3;
+constexpr int kLinkPreviewTimeoutMs = 8000;
+constexpr qsizetype kMaxLinkPreviewBytes = 512 * 1024;
 constexpr int kPublishTimeoutMs = 12000;
 constexpr int kContactTimeoutMs = 12000;
 constexpr int kLoadingTimeoutMs = 15000;
@@ -207,6 +212,264 @@ QString trimUrlEnd(const QString &url) {
         }
     }
     return trimmed;
+}
+
+QString decodeHtmlEntities(const QString &text) {
+    if (!text.contains(QLatin1Char('&')))
+        return text;
+    QString out;
+    out.reserve(text.size());
+    for (int i = 0; i < text.size(); ++i) {
+        if (text.at(i) != QLatin1Char('&')) {
+            out += text.at(i);
+            continue;
+        }
+        const int semi = text.indexOf(QLatin1Char(';'), i + 1);
+        if (semi < 0 || semi - i > 16) {
+            out += text.at(i);
+            continue;
+        }
+        const QString entity = text.mid(i + 1, semi - i - 1);
+        QString replacement;
+        if (entity.startsWith(QLatin1Char('#'))) {
+            const bool hex = entity.size() > 1
+                             && (entity.at(1) == QLatin1Char('x') || entity.at(1) == QLatin1Char('X'));
+            bool ok = false;
+            const uint code = entity.mid(hex ? 2 : 1).toUInt(&ok, hex ? 16 : 10);
+            if (ok && code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
+                const char32_t codepoint = static_cast<char32_t>(code);
+                replacement = QString::fromUcs4(&codepoint, 1);
+            }
+        } else {
+            const QString key = entity.toLower();
+            if (key == QLatin1String("amp"))
+                replacement = QStringLiteral("&");
+            else if (key == QLatin1String("lt"))
+                replacement = QStringLiteral("<");
+            else if (key == QLatin1String("gt"))
+                replacement = QStringLiteral(">");
+            else if (key == QLatin1String("quot"))
+                replacement = QStringLiteral("\"");
+            else if (key == QLatin1String("apos"))
+                replacement = QStringLiteral("'");
+            else if (key == QLatin1String("nbsp"))
+                replacement = QStringLiteral(" ");
+        }
+        if (replacement.isEmpty()) {
+            out += text.at(i);
+        } else {
+            out += replacement;
+            i = semi;
+        }
+    }
+    return out;
+}
+
+QString cleanPreviewText(const QString &text, int maxChars) {
+    QString cleaned = text;
+    cleaned.replace(QChar(0x00A0), QLatin1Char(' '));
+    cleaned = cleaned.simplified();
+    return previewText(cleaned, maxChars);
+}
+
+QHash<QString, QString> parseTagAttributes(const QString &attributes) {
+    QHash<QString, QString> result;
+    int i = 0;
+    const int n = attributes.size();
+    while (i < n) {
+        while (i < n && (attributes.at(i).isSpace() || attributes.at(i) == QLatin1Char('/')))
+            ++i;
+        if (i >= n)
+            break;
+        const int nameStart = i;
+        while (i < n && !attributes.at(i).isSpace() && attributes.at(i) != QLatin1Char('=')
+               && attributes.at(i) != QLatin1Char('/') && attributes.at(i) != QLatin1Char('>'))
+            ++i;
+        if (i == nameStart) {
+            ++i;
+            continue;
+        }
+        const QString name = attributes.mid(nameStart, i - nameStart).toLower();
+        while (i < n && attributes.at(i).isSpace())
+            ++i;
+        if (i >= n || attributes.at(i) != QLatin1Char('=')) {
+            result.insert(name, QString());
+            continue;
+        }
+        ++i;
+        while (i < n && attributes.at(i).isSpace())
+            ++i;
+        QString value;
+        if (i < n && (attributes.at(i) == QLatin1Char('"') || attributes.at(i) == QLatin1Char('\''))) {
+            const QChar quote = attributes.at(i++);
+            const int valueStart = i;
+            while (i < n && attributes.at(i) != quote)
+                ++i;
+            value = attributes.mid(valueStart, i - valueStart);
+            if (i < n)
+                ++i;
+        } else {
+            const int valueStart = i;
+            while (i < n && !attributes.at(i).isSpace() && attributes.at(i) != QLatin1Char('>'))
+                ++i;
+            value = attributes.mid(valueStart, i - valueStart);
+        }
+        result.insert(name, decodeHtmlEntities(value).trimmed());
+    }
+    return result;
+}
+
+struct OpenGraphData {
+    QString title;
+    QString description;
+    QString image;
+    QString siteName;
+    bool hasOpenGraph = false;
+};
+
+OpenGraphData parseOpenGraph(const QString &html, const QUrl &baseUrl) {
+    OpenGraphData result;
+    QHash<QString, QString> og;
+    QString fallbackTitle;
+    QString fallbackDescription;
+    QString fallbackImage;
+    QString twitterTitle;
+    QString twitterDescription;
+    QString twitterImage;
+
+    const int scanLimit = static_cast<int>(qMin<qsizetype>(html.size(), kMaxLinkPreviewBytes));
+    int pos = 0;
+    while (pos < scanLimit) {
+        const int lt = html.indexOf(QLatin1Char('<'), pos);
+        if (lt < 0 || lt >= scanLimit)
+            break;
+        if (html.mid(lt, 4) == QLatin1String("<!--")) {
+            const int end = html.indexOf(QStringLiteral("-->"), lt + 4);
+            if (end < 0 || end >= scanLimit)
+                break;
+            pos = end + 3;
+            continue;
+        }
+        int i = lt + 1;
+        if (i >= scanLimit)
+            break;
+        bool closing = false;
+        if (html.at(i) == QLatin1Char('/')) {
+            closing = true;
+            ++i;
+        }
+        if (i >= scanLimit || !html.at(i).isLetter()) {
+            pos = i;
+            continue;
+        }
+        const int nameStart = i;
+        while (i < scanLimit
+               && (html.at(i).isLetterOrNumber() || html.at(i) == QLatin1Char('-')
+                   || html.at(i) == QLatin1Char(':')))
+            ++i;
+        const QString tagName = html.mid(nameStart, i - nameStart).toLower();
+        int end = i;
+        QChar quote;
+        while (end < scanLimit) {
+            const QChar ch = html.at(end);
+            if (!quote.isNull()) {
+                if (ch == quote)
+                    quote = QChar();
+            } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+                quote = ch;
+            } else if (ch == QLatin1Char('>')) {
+                break;
+            }
+            ++end;
+        }
+        if (end >= scanLimit)
+            break;
+        if (closing) {
+            if (tagName == QLatin1String("head"))
+                break;
+            pos = end + 1;
+            continue;
+        }
+        const QString attributeText = html.mid(i, end - i);
+        if (tagName == QLatin1String("meta")) {
+            const QHash<QString, QString> attributes = parseTagAttributes(attributeText);
+            QString key = attributes.value(QStringLiteral("property")).toLower();
+            if (key.isEmpty())
+                key = attributes.value(QStringLiteral("name")).toLower();
+            const QString content = attributes.value(QStringLiteral("content")).trimmed();
+            if (!key.isEmpty() && !content.isEmpty()) {
+                if (key.startsWith(QLatin1String("og:"))) {
+                    result.hasOpenGraph = true;
+                    if (!og.contains(key))
+                        og.insert(key, content);
+                } else if (key == QLatin1String("description") && fallbackDescription.isEmpty()) {
+                    fallbackDescription = content;
+                } else if (key == QLatin1String("twitter:title") && twitterTitle.isEmpty()) {
+                    twitterTitle = content;
+                } else if (key == QLatin1String("twitter:description") && twitterDescription.isEmpty()) {
+                    twitterDescription = content;
+                } else if (key == QLatin1String("twitter:image") && twitterImage.isEmpty()) {
+                    twitterImage = content;
+                }
+            }
+        } else if (tagName == QLatin1String("title")) {
+            const int close = html.indexOf(QStringLiteral("</title"), end + 1, Qt::CaseInsensitive);
+            if (close > end && close < scanLimit) {
+                QString title = html.mid(end + 1, close - end - 1);
+                title.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+                fallbackTitle = decodeHtmlEntities(title).simplified();
+            }
+        } else if (tagName == QLatin1String("link")) {
+            const QHash<QString, QString> attributes = parseTagAttributes(attributeText);
+            const QString rel = attributes.value(QStringLiteral("rel")).toLower();
+            const QString href = attributes.value(QStringLiteral("href")).trimmed();
+            if (!href.isEmpty() && fallbackImage.isEmpty() && rel.split(QLatin1Char(' ')).contains(QStringLiteral("image_src")))
+                fallbackImage = href;
+        }
+        pos = end + 1;
+    }
+
+    if (!result.hasOpenGraph)
+        return result;
+
+    const auto pick = [&og](const QString &key) { return og.value(key).trimmed(); };
+    QString title = pick(QStringLiteral("og:title"));
+    if (title.isEmpty())
+        title = twitterTitle;
+    if (title.isEmpty())
+        title = fallbackTitle;
+    result.title = cleanPreviewText(title, 200);
+
+    QString description = pick(QStringLiteral("og:description"));
+    if (description.isEmpty())
+        description = twitterDescription;
+    if (description.isEmpty())
+        description = fallbackDescription;
+    result.description = cleanPreviewText(description, 420);
+
+    QString image = pick(QStringLiteral("og:image"));
+    if (image.isEmpty())
+        image = pick(QStringLiteral("og:image:secure_url"));
+    if (image.isEmpty())
+        image = pick(QStringLiteral("og:image:url"));
+    if (image.isEmpty())
+        image = twitterImage;
+    if (image.isEmpty())
+        image = fallbackImage;
+    if (!image.isEmpty()) {
+        const QUrl resolved = baseUrl.resolved(QUrl(image));
+        if (isHttpUrl(resolved.toString()))
+            result.image = resolved.toString();
+    }
+
+    result.siteName = cleanPreviewText(pick(QStringLiteral("og:site_name")), 100);
+    if (result.siteName.isEmpty()) {
+        QString host = baseUrl.host().toLower();
+        if (host.startsWith(QLatin1String("www.")))
+            host = host.mid(4);
+        result.siteName = host;
+    }
+    return result;
 }
 
 QString escapeHtml(const QString &text) {
@@ -430,6 +693,10 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     m_refTimer.setInterval(300);
     connect(&m_refTimer, &QTimer::timeout, this, &Backend::requestReferencedEvents);
 
+    m_linkTimer.setSingleShot(true);
+    m_linkTimer.setInterval(250);
+    connect(&m_linkTimer, &QTimer::timeout, this, &Backend::requestLinkPreviews);
+
     m_flashTimer.setSingleShot(true);
     m_flashTimer.setInterval(4500);
     connect(&m_flashTimer, &QTimer::timeout, this, [this] {
@@ -474,6 +741,13 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
 
 Backend::~Backend() {
     flushState();
+    for (QNetworkReply *reply : std::as_const(m_linkReplies)) {
+        if (!reply)
+            continue;
+        reply->disconnect(this);
+        reply->abort();
+    }
+    m_linkReplies.clear();
 }
 
 void Backend::start() {
@@ -489,6 +763,7 @@ void Backend::start() {
         subscribePublic();
     }
     scheduleReferenceRequest();
+    scheduleLinkPreviewRequest();
 }
 
 void Backend::flushState() {
@@ -596,6 +871,23 @@ void Backend::loadState() {
             if (ok && event.verifyId())
                 m_events.insert(event.id, event);
         }
+        for (const QJsonValue &value : object.value(QStringLiteral("linkPreviews")).toArray()) {
+            const QJsonObject entry = value.toObject();
+            const QString url = entry.value(QStringLiteral("url")).toString();
+            if (!isHttpUrl(url))
+                continue;
+            LinkPreview preview;
+            preview.url = url;
+            preview.title = entry.value(QStringLiteral("title")).toString();
+            preview.description = entry.value(QStringLiteral("description")).toString();
+            preview.image = entry.value(QStringLiteral("image")).toString();
+            if (!preview.image.isEmpty() && !isHttpUrl(preview.image))
+                preview.image.clear();
+            preview.siteName = entry.value(QStringLiteral("site_name")).toString();
+            if (preview.title.isEmpty() && preview.description.isEmpty() && preview.image.isEmpty())
+                continue;
+            m_linkPreviews.insert(url, preview);
+        }
     }
     loadContactsFor(m_pubkey);
     rebuildFeed();
@@ -666,9 +958,23 @@ void Backend::saveStateNow() {
         entry.insert(QStringLiteral("website"), it.value().website);
         profileArray.append(entry);
     }
+    QJsonArray previewArray;
+    QStringList previewUrls = m_linkPreviews.keys();
+    previewUrls.sort();
+    for (const QString &url : std::as_const(previewUrls)) {
+        const LinkPreview &preview = m_linkPreviews.value(url);
+        QJsonObject entry;
+        entry.insert(QStringLiteral("url"), preview.url);
+        entry.insert(QStringLiteral("title"), preview.title);
+        entry.insert(QStringLiteral("description"), preview.description);
+        entry.insert(QStringLiteral("image"), preview.image);
+        entry.insert(QStringLiteral("site_name"), preview.siteName);
+        previewArray.append(entry);
+    }
     QJsonObject cache;
     cache.insert(QStringLiteral("events"), eventArray);
     cache.insert(QStringLiteral("profiles"), profileArray);
+    cache.insert(QStringLiteral("linkPreviews"), previewArray);
     writeFile(statePath(m_stateDirectory, QStringLiteral("cache.json")),
               QJsonDocument(cache).toJson(QJsonDocument::Indented));
     saveConfig();
@@ -819,6 +1125,7 @@ void Backend::logout() {
     m_refSubId.clear();
     m_lastRefSignature.clear();
     m_refTimer.stop();
+    clearLinkPreviewRequests();
     scheduleStateSave();
     setFlash(Flash::LoggedOut);
     setLoading(false);
@@ -1065,11 +1372,152 @@ void Backend::openNostrUri(const QString &uri) {
         setError(tr("Couldn't open the link."));
 }
 
+void Backend::scheduleLinkPreviewRequest() {
+    if (m_started)
+        m_linkTimer.start();
+}
+
+QVariantList Backend::noteLinkPreviews(const QString &content, const QVariantList &media) const {
+    QSet<QString> mediaUrls;
+    for (const QVariant &value : media) {
+        const QString url = value.toMap().value(QStringLiteral("url")).toString();
+        if (url.isEmpty())
+            continue;
+        mediaUrls.insert(url);
+        mediaUrls.insert(QUrl(url).toString());
+    }
+    QVariantList previews;
+    for (const QString &url : extractHttpUrls(content)) {
+        const QString canonical = QUrl(url).toString();
+        if (mediaUrls.contains(url) || mediaUrls.contains(canonical)
+            || !mediaKindFor(QUrl(url), {}).isEmpty())
+            continue;
+        const auto it = m_linkPreviews.constFind(url);
+        if (it == m_linkPreviews.constEnd())
+            continue;
+        if (it->title.isEmpty() && it->description.isEmpty() && it->image.isEmpty())
+            continue;
+        QVariantMap map;
+        map.insert(QStringLiteral("url"), it->url);
+        map.insert(QStringLiteral("title"), it->title);
+        map.insert(QStringLiteral("description"), it->description);
+        map.insert(QStringLiteral("image"), it->image);
+        map.insert(QStringLiteral("siteName"), it->siteName);
+        previews.append(map);
+        if (previews.size() >= kMaxLinkPreviewsPerNote)
+            break;
+    }
+    return previews;
+}
+
+void Backend::requestLinkPreviews() {
+    if (!m_started)
+        return;
+    const QVariantMap note = selectedNote();
+    if (note.isEmpty() || note.value(QStringLiteral("locked")).toBool())
+        return;
+    QSet<QString> mediaUrls;
+    for (const QVariant &value : note.value(QStringLiteral("media")).toList()) {
+        const QString url = value.toMap().value(QStringLiteral("url")).toString();
+        if (url.isEmpty())
+            continue;
+        mediaUrls.insert(url);
+        mediaUrls.insert(QUrl(url).toString());
+    }
+    int accepted = 0;
+    for (const QString &url : extractHttpUrls(note.value(QStringLiteral("content")).toString())) {
+        if (accepted >= kMaxLinkPreviewsPerNote)
+            break;
+        const QString canonical = QUrl(url).toString();
+        if (mediaUrls.contains(url) || mediaUrls.contains(canonical)
+            || !mediaKindFor(QUrl(url), {}).isEmpty())
+            continue;
+        if (m_linkPreviews.contains(url)) {
+            ++accepted;
+            continue;
+        }
+        if (m_linkAttempted.contains(url) || m_linkReplies.contains(url))
+            continue;
+        fetchLinkPreview(url);
+        ++accepted;
+    }
+}
+
+void Backend::fetchLinkPreview(const QString &url) {
+    QUrl parsed;
+    if (!isHttpUrl(url, &parsed) || m_linkReplies.contains(url))
+        return;
+    m_linkAttempted.insert(url);
+    QNetworkRequest request(parsed);
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Qtnostr/0.1"));
+    request.setRawHeader("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setMaximumRedirectsAllowed(5);
+    request.setTransferTimeout(kLinkPreviewTimeoutMs);
+    QNetworkReply *reply = m_network.get(request);
+    m_linkReplies.insert(url, reply);
+    connect(reply, &QNetworkReply::downloadProgress, this, [reply](qint64 received, qint64) {
+        if (received > kMaxLinkPreviewBytes)
+            reply->abort();
+    });
+    connect(reply, &QNetworkReply::readyRead, this, [reply]() {
+        if (reply->bytesAvailable() > kMaxLinkPreviewBytes)
+            reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, url, reply]() {
+        if (m_linkReplies.value(url) == reply)
+            m_linkReplies.remove(url);
+        const QNetworkReply::NetworkError error = reply->error();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
+        const QUrl finalUrl = reply->url();
+        const QByteArray body = error == QNetworkReply::NoError ? reply->readAll() : QByteArray();
+        reply->deleteLater();
+        m_linkAttempted.insert(url);
+        if (error != QNetworkReply::NoError || status < 200 || status >= 300)
+            return;
+        const QString mime = contentType.section(QLatin1Char(';'), 0, 0).trimmed();
+        if (!mime.isEmpty() && mime != QLatin1String("text/html")
+            && mime != QLatin1String("application/xhtml+xml"))
+            return;
+        if (body.isEmpty() || body.size() > kMaxLinkPreviewBytes)
+            return;
+        const OpenGraphData og = parseOpenGraph(QString::fromUtf8(body), finalUrl);
+        if (!og.hasOpenGraph || (og.title.isEmpty() && og.description.isEmpty() && og.image.isEmpty()))
+            return;
+        LinkPreview preview;
+        preview.url = url;
+        preview.title = og.title;
+        preview.description = og.description;
+        preview.image = og.image;
+        preview.siteName = og.siteName;
+        m_linkPreviews.insert(url, preview);
+        scheduleStateSave();
+        rebuildFeed();
+    });
+}
+
+void Backend::clearLinkPreviewRequests() {
+    m_linkTimer.stop();
+    const auto replies = m_linkReplies;
+    m_linkReplies.clear();
+    for (QNetworkReply *reply : replies) {
+        if (!reply)
+            continue;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    m_linkAttempted.clear();
+    m_linkPreviews.clear();
+}
+
 void Backend::refresh() {
     cancelPendingOperations();
     m_error.clear();
     emit errorChanged();
     m_lastRefSignature.clear();
+    m_linkAttempted.clear();
     if (m_publicMode)
         subscribePublic();
     else if (hasIdentity())
@@ -1077,6 +1525,7 @@ void Backend::refresh() {
     else
         subscribePublic();
     scheduleReferenceRequest();
+    scheduleLinkPreviewRequest();
     if (connectedRelays() == 0)
         setLoading(false);
 }
@@ -1371,6 +1820,7 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
                                          : tr("Encrypted message");
         const QString content = privateNote.locked ? tr("Couldn't decrypt this message.")
                                                    : privateNote.content;
+        const QVariantList media = privateNote.locked ? QVariantList{} : noteMedia(privateNote.tags, content);
         map.insert(QStringLiteral("id"), event.id);
         map.insert(QStringLiteral("pubkey"), sender);
         map.insert(QStringLiteral("createdAt"),
@@ -1382,8 +1832,9 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
                    privateNote.locked ? escapeHtmlWithBreaks(content) : richContentFor(content));
         map.insert(QStringLiteral("references"),
                    privateNote.locked ? QVariantList{} : noteReferences(content));
-        map.insert(QStringLiteral("media"),
-                   privateNote.locked ? QVariantList{} : noteMedia(privateNote.tags, content));
+        map.insert(QStringLiteral("media"), media);
+        map.insert(QStringLiteral("linkPreviews"),
+                   privateNote.locked ? QVariantList{} : noteLinkPreviews(content, media));
         map.insert(QStringLiteral("links"), privateNote.locked ? QStringList{} : extractHttpUrls(content));
         map.insert(QStringLiteral("author"), display);
         map.insert(QStringLiteral("initial"), initialFor(display));
@@ -1405,7 +1856,9 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     map.insert(QStringLiteral("preview"), readableNoteText(event.content));
     map.insert(QStringLiteral("richContent"), richContentFor(event.content));
     map.insert(QStringLiteral("references"), noteReferences(event.content));
-    map.insert(QStringLiteral("media"), noteMedia(event.tags, event.content));
+    const QVariantList media = noteMedia(event.tags, event.content);
+    map.insert(QStringLiteral("media"), media);
+    map.insert(QStringLiteral("linkPreviews"), noteLinkPreviews(event.content, media));
     map.insert(QStringLiteral("links"), extractHttpUrls(event.content));
     map.insert(QStringLiteral("author"), display);
     map.insert(QStringLiteral("initial"), initialFor(display));
@@ -1471,6 +1924,7 @@ void Backend::rebuildFeed() {
         nextSelected = qBound(0, oldSelected, m_notes.size() - 1);
     m_selected = nextSelected;
     scheduleReferenceRequest();
+    scheduleLinkPreviewRequest();
     emit notesChanged();
     emit selectionChanged();
 }
@@ -1507,6 +1961,7 @@ void Backend::selectIndex(int index) {
     if (bounded == m_selected)
         return;
     m_selected = bounded;
+    scheduleLinkPreviewRequest();
     emit selectionChanged();
 }
 
