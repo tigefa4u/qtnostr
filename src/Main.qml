@@ -189,7 +189,7 @@ ApplicationWindow {
     Shortcut { sequence: "End"; enabled: win.singleKeys; onActivated: backend.selectIndex(backend.noteCount - 1) }
     Shortcut { sequence: "Return"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: win.mode = win.mode === 0 ? 1 : 0 }
     Shortcut { sequence: "Escape"; enabled: !win.anyDialog && !help.opened && win.mode === 1; onActivated: win.mode = 0 }
-    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && backend.error !== ""; onActivated: backend.clearError() }
+    Shortcut { sequence: "Escape"; enabled: win.singleKeys && win.mode === 0 && (backend.hashtagFilter !== "" || backend.error !== ""); onActivated: { if (backend.hashtagFilter !== "") backend.clearHashtag(); else backend.clearError() } }
     Shortcut { sequence: "F"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.toggleFollow() }
     Shortcut { sequence: "T"; enabled: win.singleKeys && backend.hasIdentity; onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
     Shortcut { sequence: "R"; enabled: win.singleKeys; onActivated: win.openRelays() }
@@ -218,6 +218,10 @@ ApplicationWindow {
         function onErrorChanged() {
             if (backend.error !== "")
                 Qt.callLater(win.ensureErrorVisible)
+        }
+        function onHashtagChanged() {
+            if (backend.hashtagFilter !== "")
+                win.mode = 0
         }
     }
 
@@ -269,7 +273,8 @@ ApplicationWindow {
                             anchors.centerIn: parent
                             font.pixelSize: win.fontSize("body-small", 11)
                             font.bold: true
-                            text: backend.publicMode || !backend.hasIdentity ? qsTr("Public timeline") : qsTr("Following")
+                            text: backend.hashtagFilter !== "" ? "#" + backend.hashtagFilter
+                                  : backend.publicMode || !backend.hasIdentity ? qsTr("Public timeline") : qsTr("Following")
                             color: win.fg
                         }
                     }
@@ -1722,7 +1727,8 @@ ApplicationWindow {
                         { keys: "R", action: qsTr("Manage relays") },
                         { keys: "I", action: qsTr("Identity and keys") },
                         { keys: "Ctrl+Return", action: qsTr("Publish the note from the editor") },
-                        { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, or leave full-screen reading") },
+                        { keys: "Esc", action: qsTr("Close a dialog, dismiss an error, clear a hashtag, or leave full-screen reading") },
+                        { keys: "#tag", action: qsTr("Show all notes with that hashtag") },
                         { keys: "?", action: qsTr("Show or hide the shortcuts") },
                         { keys: "Q", action: qsTr("Quit") }
                     ]

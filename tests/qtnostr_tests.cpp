@@ -932,6 +932,96 @@ private slots:
         QVERIFY(!preview.contains(QStringLiteral("npub1")));
     }
 
+
+    void hashtagsRenderAndFilterTheFeed() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        backend.start();
+        QVERIFY(backend.waitForConnected(5000));
+        QTRY_VERIFY(relay.sawRequest());
+
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32'), carol = keyOf('\x43');
+        const Event tagged = Event::createSigned(
+            1,
+            QStringLiteral("Hello #Nostr https://example.com/page#frag C#code #rust-lang #caf\u00e9"),
+            {}, alice, 4000);
+        const Event plain = Event::createSigned(1, QStringLiteral("No hashtags here."), {}, bob, 3000);
+        const Event tTagged = Event::createSigned(
+            1, QStringLiteral("Plain body with a tag."), {{QStringLiteral("t"), QStringLiteral("nosTr")}},
+            carol, 2000);
+        relay.sendEvent(tagged.toJson());
+        relay.sendEvent(plain.toJson());
+        relay.sendEvent(tTagged.toJson());
+        QTRY_COMPARE(backend.noteCount(), 3);
+
+        const QString rich = backend.selectedNote().value(QStringLiteral("richContent")).toString();
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"hashtag:nostr\">#Nostr</a>")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"https://example.com/page#frag\">https://example.com/page#frag</a>")));
+        QVERIFY(!rich.contains(QStringLiteral("hashtag:frag")));
+        QVERIFY(rich.contains(QStringLiteral("C#code")));
+        QVERIFY(!rich.contains(QStringLiteral(">#code</a>")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"hashtag:rust-lang\">#rust-lang</a>")));
+        QVERIFY(rich.contains(QStringLiteral(">#caf\u00e9</a>")));
+
+        backend.openHashtag(QStringLiteral("#Nostr"));
+        QCOMPARE(backend.hashtagFilter(), QStringLiteral("nostr"));
+        QCOMPARE(backend.noteCount(), 2);
+        QSet<QString> filteredIds;
+        for (const QVariant &note : backend.notes())
+            filteredIds.insert(note.toMap().value(QStringLiteral("id")).toString());
+        QVERIFY(filteredIds.contains(tagged.id));
+        QVERIFY(filteredIds.contains(tTagged.id));
+        QVERIFY(!filteredIds.contains(plain.id));
+
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("hashtag-")));
+        bool hashtagFilterSent = false;
+        for (const QJsonArray &array : relay.received) {
+            if (array.size() < 3 || array.at(0).toString() != QLatin1String("REQ")
+                || !array.at(1).toString().startsWith(QStringLiteral("hashtag-")))
+                continue;
+            const QJsonObject filter = array.at(2).toObject();
+            if (filter.value(QStringLiteral("#t")).toArray().contains(QJsonValue(QStringLiteral("nostr")))
+                && filter.value(QStringLiteral("kinds")).toArray().contains(1))
+                hashtagFilterSent = true;
+        }
+        QVERIFY(hashtagFilterSent);
+
+        // A live note with the hashtag joins the filtered feed; other notes don't.
+        const Event fresh = Event::createSigned(1, QStringLiteral("Fresh #NOSTR note"), {}, alice, 5000);
+        const Event other = Event::createSigned(1, QStringLiteral("Unrelated note"), {}, bob, 6000);
+        relay.sendEvent(fresh.toJson());
+        relay.sendEvent(other.toJson());
+        QTRY_COMPARE(backend.noteCount(), 3);
+        const auto containsNote = [&backend](const QString &id) {
+            for (const QVariant &note : backend.notes()) {
+                if (note.toMap().value(QStringLiteral("id")).toString() == id)
+                    return true;
+            }
+            return false;
+        };
+        QVERIFY(containsNote(fresh.id));
+        QVERIFY(!containsNote(other.id));
+
+        const auto feedRequestCount = [&relay]() {
+            int count = 0;
+            for (const QJsonArray &array : relay.received) {
+                if (array.size() >= 2 && array.at(0).toString() == QLatin1String("REQ")
+                    && array.at(1).toString().startsWith(QStringLiteral("feed-")))
+                    ++count;
+            }
+            return count;
+        };
+        const int before = feedRequestCount();
+        backend.clearHashtag();
+        QVERIFY(backend.hashtagFilter().isEmpty());
+        QCOMPARE(backend.noteCount(), 5);
+        QTRY_VERIFY(feedRequestCount() > before);
+    }
+
     void linkPreviewsUseOpenGraphMetadata() {
         using namespace nostr;
         FakeHttpServer server;
@@ -1931,6 +2021,57 @@ private slots:
         const QString rich = bodyText->property("text").toString();
         QVERIFY(rich.contains(QStringLiteral("\u2197 Bob</a>")));
         QVERIFY(!rich.contains(QStringLiteral(">nostr:")));
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+
+    void windowRendersAndOpensHashtags() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32');
+        const Event aliceNote = Event::createSigned(1, QStringLiteral("Hello #Nostr"), {}, alice, 2000);
+        const Event bobNote = Event::createSigned(1, QStringLiteral("Other #rust"), {}, bob, 1000);
+        const Event aliceNote2 = Event::createSigned(1, QStringLiteral("Again #NOSTR"), {}, alice, 1500);
+        backend.ingestEvent(aliceNote.toJson());
+        backend.ingestEvent(aliceNote2.toJson());
+        backend.ingestEvent(bobNote.toJson());
+        backend.selectIndex(0);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *bodyText = item(window->contentItem(), "noteBodyText");
+        QVERIFY(bodyText);
+        QTRY_VERIFY(bodyText->property("text").toString().contains(
+            QStringLiteral("<a href=\"hashtag:nostr\">#Nostr</a>")));
+        QVERIFY(QMetaObject::invokeMethod(bodyText, "linkActivated",
+                                          Q_ARG(QString, QStringLiteral("hashtag:nostr"))));
+        QTRY_COMPARE(backend.hashtagFilter(), QStringLiteral("nostr"));
+        QTRY_COMPARE(backend.noteCount(), 2);
+        QVERIFY(QMetaObject::invokeMethod(bodyText, "linkActivated",
+                                          Q_ARG(QString, QStringLiteral("hashtag:rust"))));
+        QTRY_COMPARE(backend.hashtagFilter(), QStringLiteral("rust"));
+        QTRY_COMPARE(backend.noteCount(), 1);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

@@ -41,6 +41,7 @@ constexpr int kPrivateChatKind = 14;
 constexpr int kPrivateFileKind = 15;
 constexpr int kGiftWrapKind = 1059;
 constexpr int kPublicFeedLimit = 100;
+constexpr int kHashtagFeedLimit = 200;
 constexpr int kContactFetchLimit = 5;
 constexpr int kPrivateFeedLimit = 100;
 constexpr int kSentDmLimit = 50;
@@ -105,8 +106,8 @@ const QRegularExpression &urlPattern() {
 
 const QRegularExpression &richPattern() {
     static const QRegularExpression pattern(
-        QStringLiteral("(https?://[^\\s<>\"']+)|(nostr:[A-Za-z0-9]+)|(@?(?:npub|nprofile|note|nevent|naddr|nrelay)1[02-9ac-hj-np-z]+)"),
-        QRegularExpression::CaseInsensitiveOption);
+        QStringLiteral("(https?://[^\\s<>\"']+)|(nostr:[A-Za-z0-9]+)|(@?(?:npub|nprofile|note|nevent|naddr|nrelay)1[02-9ac-hj-np-z]+)|(#[\\p{L}\\p{N}_]+(?:-[\\p{L}\\p{N}_]+)*)"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
     return pattern;
 }
 
@@ -145,6 +146,56 @@ bool nostrMentionBoundary(const QString &text, qsizetype start) {
     const QChar previous = text.at(start - 1);
     return !(previous.isLetterOrNumber() || previous == QLatin1Char('_')
              || previous == QLatin1Char('/') || previous == QLatin1Char(':'));
+}
+
+bool hashtagBoundary(const QString &text, qsizetype start) {
+    if (start <= 0)
+        return true;
+    const QChar previous = text.at(start - 1);
+    return !(previous.isLetterOrNumber() || previous == QLatin1Char('_')
+             || previous == QLatin1Char('/') || previous == QLatin1Char(':')
+             || previous == QLatin1Char('&'));
+}
+
+QString normalizeHashtag(const QString &input) {
+    QString value = input.trimmed();
+    if (value.startsWith(QLatin1String("hashtag:"), Qt::CaseInsensitive))
+        value = value.mid(8);
+    value = QUrl::fromPercentEncoding(value.toUtf8()).trimmed();
+    if (value.startsWith(QLatin1Char('#')))
+        value = value.mid(1).trimmed();
+    value = value.toLower();
+    static const QRegularExpression valid(
+        QStringLiteral("^[\\p{L}\\p{N}_]+(?:-[\\p{L}\\p{N}_]+)*$"),
+        QRegularExpression::UseUnicodePropertiesOption);
+    return valid.match(value).hasMatch() ? value : QString();
+}
+
+bool contentHasHashtag(const QString &content, const QString &hashtag) {
+    auto matches = richPattern().globalMatch(content);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        if (!match.captured(1).isEmpty() || !nostrToken(match).isEmpty())
+            continue;
+        const QString raw = match.captured(4);
+        if (raw.isEmpty() || !hashtagBoundary(content, match.capturedStart()))
+            continue;
+        if (raw.mid(1).toLower() == hashtag)
+            return true;
+    }
+    return false;
+}
+
+bool eventHasHashtag(const QList<QStringList> &tags, const QString &content, const QString &hashtag) {
+    const QString wanted = normalizeHashtag(hashtag);
+    if (wanted.isEmpty())
+        return false;
+    for (const QStringList &tag : tags) {
+        if (tag.size() >= 2 && tag.first().compare(QLatin1String("t"), Qt::CaseInsensitive) == 0
+            && tag.at(1).trimmed().toLower() == wanted)
+            return true;
+    }
+    return contentHasHashtag(content, wanted);
 }
 
 QList<NostrMention> mentionsIn(const QString &content) {
@@ -544,6 +595,19 @@ QString styledNoteContent(const QString &content,
             out += QStringLiteral("<a href=\"") + escapeHtml(url) + QStringLiteral("\">") + escapeHtml(url)
                    + QStringLiteral("</a>");
             last = end;
+            continue;
+        }
+        const QString hashtag = match.captured(4);
+        if (!hashtag.isEmpty()) {
+            if (!hashtagBoundary(content, start))
+                continue;
+            const QString normalized = hashtag.mid(1).toLower();
+            const QString href = QStringLiteral("hashtag:")
+                                 + QString::fromLatin1(QUrl::toPercentEncoding(normalized));
+            out += escapeHtmlWithBreaks(content.mid(last, start - last));
+            out += QStringLiteral("<a href=\"") + escapeHtml(href) + QStringLiteral("\">")
+                   + escapeHtml(hashtag) + QStringLiteral("</a>");
+            last = match.capturedEnd();
             continue;
         }
         const QString token = nostrToken(match);
@@ -1124,6 +1188,10 @@ void Backend::logout() {
     m_secret.clear();
     m_pubkey.clear();
     m_publicMode = false;
+    const bool hadHashtag = !m_hashtagFilter.isEmpty();
+    m_hashtagFilter.clear();
+    if (hadHashtag)
+        emit hashtagChanged();
     m_follows.clear();
     m_contactTags.clear();
     m_contactContent.clear();
@@ -1160,18 +1228,26 @@ void Backend::logout() {
 void Backend::browsePublic() {
     cancelPendingOperations();
     m_publicMode = true;
+    const bool hadHashtag = !m_hashtagFilter.isEmpty();
+    m_hashtagFilter.clear();
     emit modeChanged();
+    if (hadHashtag)
+        emit hashtagChanged();
     rebuildFeed();
     if (m_started)
         subscribePublic();
 }
 
 void Backend::leavePublic() {
-    if (!m_publicMode)
+    if (!m_publicMode && m_hashtagFilter.isEmpty())
         return;
     cancelPendingOperations();
     m_publicMode = false;
+    const bool hadHashtag = !m_hashtagFilter.isEmpty();
+    m_hashtagFilter.clear();
     emit modeChanged();
+    if (hadHashtag)
+        emit hashtagChanged();
     rebuildFeed();
     if (m_started) {
         if (hasIdentity())
@@ -1226,6 +1302,10 @@ void Backend::subscribeIdentity() {
 }
 
 void Backend::subscribePublic() {
+    if (!m_hashtagFilter.isEmpty()) {
+        subscribeHashtag();
+        return;
+    }
     ++m_subSerial;
     QJsonObject filter;
     QJsonArray authors;
@@ -1240,6 +1320,21 @@ void Backend::subscribePublic() {
     filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind});
     filter.insert(QStringLiteral("limit"), kPublicFeedLimit);
     replaceSubscription(m_feedSubId, QStringLiteral("feed-%1").arg(m_subSerial), filter);
+    setLoading(true);
+    m_loadingTimer.start();
+}
+
+void Backend::subscribeHashtag() {
+    if (m_hashtagFilter.isEmpty()) {
+        subscribePublic();
+        return;
+    }
+    ++m_subSerial;
+    QJsonObject filter;
+    filter.insert(QStringLiteral("#t"), QJsonArray{m_hashtagFilter});
+    filter.insert(QStringLiteral("kinds"), QJsonArray{kNoteKind});
+    filter.insert(QStringLiteral("limit"), kHashtagFeedLimit);
+    replaceSubscription(m_feedSubId, QStringLiteral("hashtag-%1").arg(m_subSerial), filter);
     setLoading(true);
     m_loadingTimer.start();
 }
@@ -1405,6 +1500,27 @@ void Backend::openNostrUri(const QString &uri) {
     const QUrl external(QStringLiteral("https://njump.me/") + mention.uri);
     if (!external.isValid() || !QDesktopServices::openUrl(external))
         setError(tr("Couldn't open the link."));
+}
+
+void Backend::openHashtag(const QString &tag) {
+    const QString normalized = normalizeHashtag(tag);
+    if (normalized.isEmpty() || normalized == m_hashtagFilter)
+        return;
+    m_hashtagFilter = normalized;
+    emit hashtagChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribeHashtag();
+}
+
+void Backend::clearHashtag() {
+    if (m_hashtagFilter.isEmpty())
+        return;
+    m_hashtagFilter.clear();
+    emit hashtagChanged();
+    rebuildFeed();
+    if (m_started)
+        subscribePublic();
 }
 
 void Backend::scheduleLinkPreviewRequest() {
@@ -1810,6 +1926,8 @@ Backend::PrivateNote Backend::decryptPrivateNote(const nostr::Event &event) cons
 }
 
 bool Backend::includeInFeed(const nostr::Event &event) const {
+    if (!m_hashtagFilter.isEmpty())
+        return event.kind == kNoteKind && eventHasHashtag(event.tags, event.content, m_hashtagFilter);
     if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
         if (m_publicMode || m_pubkey.isEmpty())
             return false;
@@ -1952,7 +2070,7 @@ void Backend::rebuildFeed() {
     for (const nostr::Event &event : std::as_const(m_events)) {
         qint64 order = event.createdAt;
         if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
-            if (m_publicMode || m_pubkey.isEmpty())
+            if (!m_hashtagFilter.isEmpty() || m_publicMode || m_pubkey.isEmpty())
                 continue;
             const PrivateNote privateNote = decryptPrivateNote(event);
             if (!privateNote.involved)

@@ -40,6 +40,8 @@ ColumnLayout {
         onLinkActivated: function(link) {
             if (link.toLowerCase().startsWith("nostr:"))
                 backend.openNostrUri(link)
+            else if (link.toLowerCase().startsWith("hashtag:"))
+                backend.openHashtag(link.substring(8))
             else
                 backend.openUrl(link)
         }

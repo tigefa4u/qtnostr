@@ -42,6 +42,7 @@ class Backend : public QObject {
     Q_PROPERTY(int connectedRelays READ connectedRelays NOTIFY relaysChanged)
     Q_PROPERTY(bool publishing READ publishing NOTIFY publishingChanged)
     Q_PROPERTY(bool publicMode READ publicMode NOTIFY modeChanged)
+    Q_PROPERTY(QString hashtagFilter READ hashtagFilter NOTIFY hashtagChanged)
 
 public:
     explicit Backend(const QString &configDirectory = {}, const QString &stateDirectory = {},
@@ -72,6 +73,7 @@ public:
     int connectedRelays() const;
     bool publishing() const { return m_publishing; }
     bool publicMode() const { return m_publicMode; }
+    QString hashtagFilter() const { return m_hashtagFilter; }
 
     Q_INVOKABLE bool generateIdentity();
     Q_INVOKABLE bool importIdentity(const QString &text);
@@ -88,6 +90,8 @@ public:
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void openUrl(const QString &url);
     Q_INVOKABLE void openNostrUri(const QString &uri);
+    Q_INVOKABLE void openHashtag(const QString &tag);
+    Q_INVOKABLE void clearHashtag();
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE bool isFollowing(const QString &pubkey) const;
@@ -110,6 +114,7 @@ signals:
     void relaysChanged();
     void publishingChanged();
     void modeChanged();
+    void hashtagChanged();
     void publishFinished(bool ok, const QString &error);
     void followFinished(bool ok, const QString &error);
 
@@ -156,6 +161,7 @@ private:
 
     void subscribeIdentity();
     void subscribePublic();
+    void subscribeHashtag();
     void replaceSubscription(QString &slot, const QString &id, const QJsonObject &filter);
     void scheduleMetadataRequest();
     void requestUnknownProfiles();
@@ -224,6 +230,7 @@ private:
     int m_selected = -1;
     bool m_loading = false;
     bool m_publicMode = false;
+    QString m_hashtagFilter;
     bool m_started = false;
     bool m_stateDirty = false;
     bool m_batchingEvents = false;
