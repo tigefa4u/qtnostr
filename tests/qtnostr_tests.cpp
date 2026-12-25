@@ -1,5 +1,6 @@
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QJsonArray>
 #include <QFile>
@@ -1083,6 +1084,43 @@ private slots:
         carolBackend.ingestEvent(dm.toJson());
         carolBackend.ingestEvent(wrapper.toJson());
         QCOMPARE(carolBackend.noteCount(), 0);
+    }
+
+    void publicTimelineCoalescesEventBursts() {
+        using namespace nostr;
+        FakeRelay relay;
+        QVERIFY(relay.listen());
+        QTemporaryDir dir;
+        writeRelayConfig(dir.path() + "/config", relay.url());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        QSignalSpy notesSpy(&backend, &Backend::notesChanged);
+        backend.start();
+        QTRY_VERIFY_WITH_TIMEOUT(relay.sawRequest(), 5000);
+        const QString subscriptionId = relay.requestIdStartingWith("feed-");
+        QVERIFY(!subscriptionId.isEmpty());
+
+        const QByteArray author = keyOf('\x21');
+        QList<QJsonObject> events;
+        events.reserve(400);
+        for (int i = 0; i < 400; ++i) {
+            const Event event =
+                Event::createSigned(1, QStringLiteral("burst note %1").arg(i), {}, author, 2000 + i);
+            events.append(event.toJson());
+        }
+
+        notesSpy.clear();
+        QElapsedTimer elapsed;
+        elapsed.start();
+        for (int i = 0; i < events.size(); ++i) {
+            relay.sendEvent(events.at(i), subscriptionId);
+            if (i % 20 == 0)
+                QTest::qWait(4);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(backend.noteCount(), 300, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.notes().first().toMap().value(QStringLiteral("content")).toString(),
+                                  QStringLiteral("burst note 399"), 3000);
+        qInfo() << "burst ms" << elapsed.elapsed() << "emits" << notesSpy.count();
+        QVERIFY2(notesSpy.count() < 80, qPrintable(QString::number(notesSpy.count())));
     }
 
     void eventsSignAndVerify() {

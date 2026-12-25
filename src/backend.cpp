@@ -37,6 +37,7 @@ constexpr int kSentDmLimit = 50;
 constexpr int kMaxEvents = 2000;
 constexpr int kMaxMediaPerNote = 8;
 constexpr int kMaxLinkPreviewsPerNote = 3;
+constexpr int kEventsPerFlush = 50;
 constexpr int kLinkPreviewTimeoutMs = 8000;
 constexpr qsizetype kMaxLinkPreviewBytes = 2 * 1024 * 1024;
 constexpr int kPublishTimeoutMs = 12000;
@@ -681,6 +682,10 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     m_stateSaveTimer.setInterval(120);
     connect(&m_stateSaveTimer, &QTimer::timeout, this, &Backend::saveStateNow);
 
+    m_eventTimer.setSingleShot(true);
+    m_eventTimer.setInterval(50);
+    connect(&m_eventTimer, &QTimer::timeout, this, &Backend::flushPendingEvents);
+
     m_loadingTimer.setSingleShot(true);
     m_loadingTimer.setInterval(kLoadingTimeoutMs);
     connect(&m_loadingTimer, &QTimer::timeout, this, [this] { setLoading(false); });
@@ -714,7 +719,9 @@ Backend::Backend(const QString &configDirectory, const QString &stateDirectory, 
     connect(&m_contactTimer, &QTimer::timeout, this, &Backend::handleContactTimeout);
 
     connect(&m_pool, &RelayPool::eventReceived, this, [this](const QJsonObject &object) {
-        handleEventObject(object);
+        m_pendingEvents.append(object);
+        if (!m_eventTimer.isActive())
+            m_eventTimer.start();
     });
     connect(&m_pool, &RelayPool::eoseReceived, this, [this](const QString &subscriptionId) {
         if (subscriptionId == m_feedSubId)
@@ -1536,10 +1543,30 @@ void Backend::ingestEvent(const QJsonObject &object) {
     handleEventObject(object);
 }
 
+void Backend::flushPendingEvents() {
+    QList<QJsonObject> pending;
+    pending.swap(m_pendingEvents);
+    if (pending.isEmpty())
+        return;
+    const int batch = qMin(pending.size(), kEventsPerFlush);
+    m_batchingEvents = true;
+    for (int i = 0; i < batch; ++i)
+        handleEventObject(pending.at(i));
+    m_batchingEvents = false;
+    for (int i = batch; i < pending.size(); ++i)
+        m_pendingEvents.append(pending.at(i));
+    if (m_feedRebuildPending) {
+        m_feedRebuildPending = false;
+        rebuildFeed();
+    }
+    if (!m_pendingEvents.isEmpty())
+        m_eventTimer.start();
+}
+
 void Backend::handleEventObject(const QJsonObject &object) {
     bool ok = false;
     const nostr::Event event = nostr::Event::fromJson(object, &ok);
-    if (!ok || !event.verifyId() || !event.verifySignature())
+    if (!ok || m_events.contains(event.id) || !event.verifyId() || !event.verifySignature())
         return;
     if (event.kind == kProfileKind)
         ingestProfile(event);
@@ -1877,6 +1904,10 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
 }
 
 void Backend::rebuildFeed() {
+    if (m_batchingEvents) {
+        m_feedRebuildPending = true;
+        return;
+    }
     const QString previousId = selectedNote().value(QStringLiteral("id")).toString();
     struct VisibleNote {
         nostr::Event event;
@@ -2355,6 +2386,9 @@ QString Backend::shortKey(const QString &text) const {
 // --- Pending operations -----------------------------------------------------
 
 void Backend::cancelPendingOperations() {
+    m_eventTimer.stop();
+    m_pendingEvents.clear();
+    m_feedRebuildPending = false;
     m_publishTimer.stop();
     if (m_publishing) {
         m_publishing = false;

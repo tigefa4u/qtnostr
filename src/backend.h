@@ -171,6 +171,7 @@ private:
 
     void inflatePublishedNote();
     void cancelPendingOperations();
+    void flushPendingEvents();
     void handleEventObject(const QJsonObject &object);
     void ingestProfile(const nostr::Event &event);
     void ingestContactList(const nostr::Event &event);
@@ -223,6 +224,8 @@ private:
     bool m_publicMode = false;
     bool m_started = false;
     bool m_stateDirty = false;
+    bool m_batchingEvents = false;
+    bool m_feedRebuildPending = false;
     bool m_publishing = false;
     QString m_error;
     QString m_feedSubId;
@@ -257,6 +260,8 @@ private:
     QString m_pendingContactRejectError;
 
     QTimer m_stateSaveTimer;
+    QTimer m_eventTimer;
+    QList<QJsonObject> m_pendingEvents;
     QTimer m_loadingTimer;
     QTimer m_metaTimer;
     QTimer m_refTimer;
