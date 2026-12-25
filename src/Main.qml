@@ -193,7 +193,7 @@ ApplicationWindow {
     Shortcut { sequence: "T"; enabled: win.singleKeys && backend.hasIdentity; onActivated: backend.publicMode ? backend.leavePublic() : backend.browsePublic() }
     Shortcut { sequence: "R"; enabled: win.singleKeys; onActivated: win.openRelays() }
     Shortcut { sequence: "I"; enabled: win.singleKeys; onActivated: win.openIdentity() }
-    Shortcut { sequence: "C"; enabled: win.singleKeys && backend.noteCount > 0; onActivated: backend.copyText(win.selected.content || "") }
+    Shortcut { sequence: "C"; enabled: win.singleKeys && backend.noteCount > 0 && !win.selected.locked; onActivated: backend.copyText(win.selected.content || "") }
     Shortcut { sequence: "Ctrl+Return"; enabled: composeDialog.opened; onActivated: composeDialog.tryPublish() }
 
     Connections {
@@ -419,6 +419,23 @@ ApplicationWindow {
                                                 font.bold: true
                                                 font.pixelSize: win.fontSize("subtitle", 13)
                                             }
+                                            Rectangle {
+                                                visible: modelData.encrypted === true
+                                                Layout.preferredHeight: Math.max(18, Math.round(20 * win.layoutScale))
+                                                Layout.preferredWidth: feedEncryptedLabel.implicitWidth + 10
+                                                color: win.selectedBg
+                                                border.color: win.line
+                                                border.width: 1
+
+                                                PlainLabel {
+                                                    id: feedEncryptedLabel
+                                                    anchors.centerIn: parent
+                                                    text: qsTr("Encrypted")
+                                                    color: win.accentColor
+                                                    font.bold: true
+                                                    font.pixelSize: win.fontSize("body-small", 10)
+                                                }
+                                            }
                                             PlainLabel {
                                                 text: win.formatTime(modelData.createdAt, translator.language)
                                                 color: win.muted
@@ -537,6 +554,23 @@ ApplicationWindow {
                                                     font.pixelSize: win.fontSize("heading", 18)
                                                     font.bold: true
                                                 }
+                                                Rectangle {
+                                                    visible: win.selected.encrypted === true
+                                                    Layout.preferredHeight: Math.max(20, Math.round(22 * win.layoutScale))
+                                                    Layout.preferredWidth: detailEncryptedLabel.implicitWidth + 12
+                                                    color: win.selectedBg
+                                                    border.color: win.line
+                                                    border.width: 1
+
+                                                    PlainLabel {
+                                                        id: detailEncryptedLabel
+                                                        anchors.centerIn: parent
+                                                        text: qsTr("Encrypted")
+                                                        color: win.accentColor
+                                                        font.bold: true
+                                                        font.pixelSize: win.fontSize("body-small", 11)
+                                                    }
+                                                }
                                                 PlainLabel {
                                                     text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
                                                     color: win.muted
@@ -559,7 +593,7 @@ ApplicationWindow {
                                         PanelButton {
                                             id: followButton
                                             objectName: "followButton"
-                                            visible: !win.selected.own
+                                            visible: !win.selected.own && (win.selected.pubkey || "") !== ""
                                             text: win.selected.followed ? qsTr("Following") : qsTr("Follow")
                                             highlighted: !win.selected.followed
                                             focusPolicy: Qt.NoFocus
@@ -567,13 +601,17 @@ ApplicationWindow {
                                         }
                                     }
 
-                                    PlainLabel {
+                                    NoteBody {
                                         Layout.fillWidth: true
-                                        text: win.selected.content || ""
-                                        wrapMode: Text.Wrap
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: win.fontSize("body", 17)
-                                        lineHeight: 1.3
+                                        note: win.selected
+                                        bodyPixelSize: win.fontSize("body", 17)
+                                        bodyLineHeight: 1.3
+                                        scaleFactor: win.layoutScale
+                                        textColor: win.fg
+                                        accentColor: win.accentColor
+                                        mutedColor: win.muted
+                                        panelColor: win.panel
+                                        lineColor: win.line
                                     }
 
                                     PlainLabel {
@@ -607,6 +645,7 @@ ApplicationWindow {
                                             id: copyButton
                                             objectName: "copyButton"
                                             text: qsTr("Copy")
+                                            enabled: !win.selected.locked
                                             focusPolicy: Qt.NoFocus
                                             onClicked: backend.copyText(win.selected.content || "")
                                         }
@@ -712,6 +751,23 @@ ApplicationWindow {
                                     font.pixelSize: win.fontSize("heading", 20)
                                     font.bold: true
                                 }
+                                Rectangle {
+                                    visible: win.selected.encrypted === true
+                                    Layout.preferredHeight: Math.max(20, Math.round(22 * win.layoutScale))
+                                    Layout.preferredWidth: readingEncryptedLabel.implicitWidth + 12
+                                    color: win.selectedBg
+                                    border.color: win.line
+                                    border.width: 1
+
+                                    PlainLabel {
+                                        id: readingEncryptedLabel
+                                        anchors.centerIn: parent
+                                        text: qsTr("Encrypted")
+                                        color: win.accentColor
+                                        font.bold: true
+                                        font.pixelSize: win.fontSize("body-small", 11)
+                                    }
+                                }
                                 PlainLabel {
                                     text: win.selected.createdAt ? win.formatTime(win.selected.createdAt, translator.language) : ""
                                     color: win.muted
@@ -724,14 +780,18 @@ ApplicationWindow {
                                 }
                             }
 
-                            PlainLabel {
+                            NoteBody {
                                 Layout.fillWidth: true
                                 visible: backend.noteCount > 0
-                                text: win.selected.content || ""
-                                wrapMode: Text.Wrap
-                                textFormat: Text.PlainText
-                                font.pixelSize: win.fontSize("display", 24)
-                                lineHeight: 1.35
+                                note: win.selected
+                                bodyPixelSize: win.fontSize("display", 24)
+                                bodyLineHeight: 1.35
+                                scaleFactor: win.layoutScale
+                                textColor: win.fg
+                                accentColor: win.accentColor
+                                mutedColor: win.muted
+                                panelColor: win.panel
+                                lineColor: win.line
                             }
 
                             PlainLabel {

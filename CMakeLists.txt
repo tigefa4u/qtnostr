@@ -9,7 +9,8 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Test)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 Multimedia DBus Test)
+find_package(OpenSSL REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -18,7 +19,8 @@ list(REMOVE_ITEM qtnostr_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(qtnostr_core STATIC ${qtnostr_sources})
 target_include_directories(qtnostr_core PUBLIC src)
 target_link_libraries(qtnostr_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Multimedia
+  Qt6::DBus OpenSSL::Crypto)
 target_compile_options(qtnostr_core PUBLIC -Wall -Wextra)
 
 add_executable(qtnostr src/main.cpp src/resources.qrc)

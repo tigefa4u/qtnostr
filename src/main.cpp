@@ -88,6 +88,19 @@ void seedDemo(Backend &backend) {
     addNote(tomas,
             QStringLiteral("Relays are cheap to run and easy to replace. Follow people, not servers."),
             36000);
+    addNote(tomas,
+            QStringLiteral("A note with a link and media: https://nostr.com\n\n"
+                           "https://placehold.co/640x360.png\n"
+                           "https://example.com/clip.mp4"),
+            30);
+
+    QString dmCipher;
+    if (nip04Encrypt(QStringLiteral("Are we still on for the walk at 5?"), nora,
+                     nostr::hexToBytes(pubkeyOf(me)), &dmCipher)) {
+        const Event dm = Event::createSigned(
+            4, dmCipher, {{QStringLiteral("p"), pubkeyOf(me)}}, nora, now - 45);
+        backend.ingestEvent(dm.toJson());
+    }
 
     const Event contacts = Event::createSigned(
         3, QString(), {{QStringLiteral("p"), pubkeyOf(nora)}, {QStringLiteral("p"), pubkeyOf(tomas)}}, me,
@@ -143,6 +156,7 @@ int main(int argc, char *argv[]) {
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+    QObject::connect(&translator, &Translator::changed, &backend, &Backend::retranslate);
     engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
     engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);

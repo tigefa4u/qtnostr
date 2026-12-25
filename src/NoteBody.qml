@@ -1,0 +1,260 @@
+import QtQuick
+import QtQuick.Layouts
+import QtMultimedia
+
+// A note's safe rich text and media previews. The HTML comes from the backend
+// with every character escaped before links are added, so note content can
+// never become markup. Video players are created only when the user asks.
+ColumnLayout {
+    id: root
+    objectName: "noteBody"
+
+    property var note: null
+    property real bodyPixelSize: 17
+    property real bodyLineHeight: 1.3
+    property real scaleFactor: 1
+    property color textColor: palette.text
+    property color accentColor: palette.highlight
+    property color mutedColor: palette.placeholderText
+    property color panelColor: palette.button
+    property color lineColor: palette.mid
+
+    readonly property var mediaItems: note && note.media !== undefined ? note.media : []
+    readonly property string htmlText: note && note.richContent !== undefined ? note.richContent : ""
+
+    spacing: Math.round(12 * scaleFactor)
+
+    Text {
+        id: bodyText
+        objectName: "noteBodyText"
+        Layout.fillWidth: true
+        text: root.htmlText
+        textFormat: Text.StyledText
+        wrapMode: Text.Wrap
+        color: root.note && root.note.locked ? root.mutedColor : root.textColor
+        font.pixelSize: root.bodyPixelSize
+        lineHeight: root.bodyLineHeight
+        linkColor: root.accentColor
+        onLinkActivated: function(link) { backend.openUrl(link) }
+
+        HoverHandler {
+            cursorShape: bodyText.hoveredLink !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
+        }
+    }
+
+    Repeater {
+        model: root.mediaItems
+        delegate: ColumnLayout {
+            id: mediaDelegate
+
+            property bool failed: false
+            property bool videoStarted: false
+            property bool videoError: false
+            property string mediaUrl: modelData.url || ""
+            property string mediaKind: modelData.kind || ""
+            property string mediaAlt: modelData.alt || ""
+
+            Layout.fillWidth: true
+            spacing: Math.round(6 * root.scaleFactor)
+
+            Rectangle {
+                visible: mediaDelegate.mediaKind === "image" && !mediaDelegate.failed
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.round(260 * root.scaleFactor)
+                color: root.panelColor
+                border.color: root.lineColor
+                border.width: 1
+
+                Image {
+                    id: mediaImage
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    source: mediaDelegate.mediaUrl
+                    asynchronous: true
+                    cache: true
+                    fillMode: Image.PreserveAspectFit
+                    sourceSize.width: Math.max(320, Math.round(720 * root.scaleFactor))
+                    onStatusChanged: {
+                        if (status === Image.Error)
+                            mediaDelegate.failed = true
+                    }
+                }
+                MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: backend.openUrl(mediaDelegate.mediaUrl)
+                }
+                PlainLabel {
+                    anchors.centerIn: parent
+                    visible: mediaImage.status === Image.Loading
+                    text: qsTr("Loading image…")
+                    color: root.mutedColor
+                    font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+                }
+            }
+
+            PlainLabel {
+                visible: mediaDelegate.mediaKind === "image" && mediaDelegate.failed
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: qsTr("Couldn't load image")
+                color: root.mutedColor
+                font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+            }
+
+            Rectangle {
+                visible: mediaDelegate.mediaKind === "image" && mediaDelegate.failed
+                Layout.fillWidth: true
+                implicitHeight: failedLink.implicitHeight + 16
+                color: root.panelColor
+                border.color: root.lineColor
+                border.width: 1
+
+                PlainLabel {
+                    id: failedLink
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    wrapMode: Text.WrapAnywhere
+                    text: mediaDelegate.mediaUrl
+                    color: root.accentColor
+                    font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: backend.openUrl(mediaDelegate.mediaUrl)
+                    }
+                }
+            }
+
+            PlainLabel {
+                visible: mediaDelegate.mediaAlt !== "" && mediaDelegate.mediaKind === "image"
+                         && !mediaDelegate.failed
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: mediaDelegate.mediaAlt
+                color: root.mutedColor
+                font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+            }
+
+            Rectangle {
+                visible: mediaDelegate.mediaKind === "video"
+                Layout.fillWidth: true
+                Layout.preferredHeight: mediaDelegate.videoStarted
+                                        ? Math.round(340 * root.scaleFactor)
+                                        : Math.round(76 * root.scaleFactor)
+                color: root.panelColor
+                border.color: root.lineColor
+                border.width: 1
+
+                ColumnLayout {
+                    visible: !mediaDelegate.videoStarted
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        PlainLabel {
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            text: mediaDelegate.mediaAlt !== "" ? mediaDelegate.mediaAlt : qsTr("Video")
+                            font.pixelSize: Math.max(12, Math.round(13 * root.scaleFactor))
+                            font.bold: true
+                        }
+                        PanelButton {
+                            objectName: "playVideoButton"
+                            text: qsTr("Play video")
+                            focusPolicy: Qt.NoFocus
+                            onClicked: {
+                                mediaDelegate.videoStarted = true
+                                mediaDelegate.videoError = false
+                            }
+                        }
+                        PanelButton {
+                            text: qsTr("Open")
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.openUrl(mediaDelegate.mediaUrl)
+                        }
+                    }
+                    PlainLabel {
+                        Layout.fillWidth: true
+                        elide: Text.ElideMiddle
+                        text: mediaDelegate.mediaUrl
+                        color: root.mutedColor
+                        font.pixelSize: Math.max(10, Math.round(11 * root.scaleFactor))
+                    }
+                }
+
+                Loader {
+                    id: videoLoader
+                    objectName: "videoLoader"
+                    anchors.fill: parent
+                    active: mediaDelegate.videoStarted
+                    visible: active && !mediaDelegate.videoError
+                    sourceComponent: videoComponent
+                }
+                Component {
+                    id: videoComponent
+                    Item {
+                        anchors.fill: parent
+
+                        MediaPlayer {
+                            id: player
+                            source: mediaDelegate.mediaUrl
+                            autoPlay: true
+                            videoOutput: videoOut
+                            audioOutput: audioOut
+                            onErrorOccurred: function(error, errorString) {
+                                mediaDelegate.videoError = true
+                            }
+                        }
+                        VideoOutput {
+                            id: videoOut
+                            anchors.fill: parent
+                            fillMode: VideoOutput.PreserveAspectFit
+                        }
+                        AudioOutput {
+                            id: audioOut
+                            volume: 0.8
+                        }
+                        RowLayout {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.margins: 8
+                            spacing: 8
+
+                            PanelButton {
+                                text: player.playbackState === MediaPlayer.PlayingState ? qsTr("Pause") : qsTr("Play")
+                                focusPolicy: Qt.NoFocus
+                                onClicked: {
+                                    if (player.playbackState === MediaPlayer.PlayingState)
+                                        player.pause()
+                                    else
+                                        player.play()
+                                }
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+                    }
+                }
+                PlainLabel {
+                    anchors.centerIn: parent
+                    visible: mediaDelegate.videoError
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    width: Math.min(parent.width - 24, 360)
+                    text: qsTr("Couldn't play video")
+                    color: root.mutedColor
+                    font.pixelSize: Math.max(11, Math.round(12 * root.scaleFactor))
+                }
+            }
+        }
+    }
+}

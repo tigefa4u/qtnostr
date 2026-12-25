@@ -4,6 +4,7 @@
         <file alias="Theme.js">Theme.js</file>
         <file alias="PlainLabel.qml">PlainLabel.qml</file>
         <file alias="PanelButton.qml">PanelButton.qml</file>
+        <file alias="NoteBody.qml">NoteBody.qml</file>
         <file alias="qtnostr.svg">../share/qtnostr.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>

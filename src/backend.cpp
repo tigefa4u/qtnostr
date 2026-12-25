@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -10,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
@@ -20,9 +22,17 @@ namespace {
 constexpr int kNoteKind = 1;
 constexpr int kProfileKind = 0;
 constexpr int kContactsKind = 3;
+constexpr int kEncryptedDmKind = 4;
+constexpr int kSealKind = 13;
+constexpr int kPrivateChatKind = 14;
+constexpr int kPrivateFileKind = 15;
+constexpr int kGiftWrapKind = 1059;
 constexpr int kPublicFeedLimit = 100;
 constexpr int kContactFetchLimit = 5;
+constexpr int kPrivateFeedLimit = 100;
+constexpr int kSentDmLimit = 50;
 constexpr int kMaxEvents = 2000;
+constexpr int kMaxMediaPerNote = 8;
 constexpr int kPublishTimeoutMs = 12000;
 constexpr int kContactTimeoutMs = 12000;
 constexpr int kLoadingTimeoutMs = 15000;
@@ -58,6 +68,217 @@ QList<QStringList> tagsFromJson(const QJsonValue &value) {
             tags << tag;
     }
     return tags;
+}
+
+bool isHttpUrl(const QString &text, QUrl *urlOut = nullptr) {
+    const QUrl url(text.trimmed());
+    const QString scheme = url.scheme().toLower();
+    if (!url.isValid() || url.host().isEmpty() || (scheme != QLatin1String("http") && scheme != QLatin1String("https")))
+        return false;
+    if (urlOut)
+        *urlOut = url;
+    return true;
+}
+
+const QRegularExpression &urlPattern() {
+    static const QRegularExpression pattern(QStringLiteral("https?://[^\\s<>\"']+"),
+                                             QRegularExpression::CaseInsensitiveOption);
+    return pattern;
+}
+
+QString trimUrlEnd(const QString &url) {
+    QString trimmed = url;
+    while (!trimmed.isEmpty()) {
+        const QChar last = trimmed.back();
+        if (QStringLiteral(".,;:!?").contains(last)) {
+            trimmed.chop(1);
+        } else if ((last == QLatin1Char(')') && trimmed.count(QLatin1Char('(')) < trimmed.count(QLatin1Char(')')))
+                   || (last == QLatin1Char(']') && trimmed.count(QLatin1Char('[')) < trimmed.count(QLatin1Char(']')))
+                   || (last == QLatin1Char('}') && trimmed.count(QLatin1Char('{')) < trimmed.count(QLatin1Char('}')))) {
+            trimmed.chop(1);
+        } else {
+            break;
+        }
+    }
+    return trimmed;
+}
+
+QString escapeHtml(const QString &text) {
+    QString out;
+    out.reserve(text.size() + 16);
+    for (const QChar ch : text) {
+        switch (ch.unicode()) {
+        case '&': out += QStringLiteral("&amp;"); break;
+        case '<': out += QStringLiteral("&lt;"); break;
+        case '>': out += QStringLiteral("&gt;"); break;
+        case '"': out += QStringLiteral("&quot;"); break;
+        case '\'': out += QStringLiteral("&#39;"); break;
+        default: out += ch; break;
+        }
+    }
+    return out;
+}
+
+QString escapeHtmlWithBreaks(const QString &text) {
+    QString normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    QString out;
+    out.reserve(normalized.size() + 16);
+    for (const QChar ch : normalized) {
+        if (ch == QLatin1Char('\n')) {
+            out += QStringLiteral("<br/>");
+        } else {
+            switch (ch.unicode()) {
+            case '&': out += QStringLiteral("&amp;"); break;
+            case '<': out += QStringLiteral("&lt;"); break;
+            case '>': out += QStringLiteral("&gt;"); break;
+            case '"': out += QStringLiteral("&quot;"); break;
+            default: out += ch; break;
+            }
+        }
+    }
+    return out;
+}
+
+QString styledNoteContent(const QString &content) {
+    QString out;
+    qsizetype last = 0;
+    auto matches = urlPattern().globalMatch(content);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const QString raw = match.captured(0);
+        const QString url = trimUrlEnd(raw);
+        if (!isHttpUrl(url))
+            continue;
+        const qsizetype start = match.capturedStart();
+        const qsizetype end = start + url.size();
+        if (start < last || end > content.size())
+            continue;
+        out += escapeHtmlWithBreaks(content.mid(last, start - last));
+        out += QStringLiteral("<a href=\"") + escapeHtml(url) + QStringLiteral("\">") + escapeHtml(url)
+               + QStringLiteral("</a>");
+        last = end;
+    }
+    out += escapeHtmlWithBreaks(content.mid(last));
+    return out;
+}
+
+QStringList extractHttpUrls(const QString &content) {
+    QStringList urls;
+    auto matches = urlPattern().globalMatch(content);
+    while (matches.hasNext()) {
+        const QString url = trimUrlEnd(matches.next().captured(0));
+        if (isHttpUrl(url) && !urls.contains(url))
+            urls << url;
+    }
+    return urls;
+}
+
+QString mediaKindFor(const QUrl &url, const QString &mime) {
+    const QString type = mime.section(QLatin1Char(';'), 0, 0).trimmed().toLower();
+    if (type.startsWith(QLatin1String("image/")))
+        return QStringLiteral("image");
+    if (type.startsWith(QLatin1String("video/")))
+        return QStringLiteral("video");
+    const QString path = url.path().toLower();
+    const qsizetype dot = path.lastIndexOf(QLatin1Char('.'));
+    const QString extension = dot >= 0 ? path.mid(dot + 1) : QString();
+    static const QSet<QString> images{
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"), QStringLiteral("gif"),
+        QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("svg"), QStringLiteral("avif"),
+        QStringLiteral("ico"), QStringLiteral("tif"), QStringLiteral("tiff")};
+    static const QSet<QString> videos{
+        QStringLiteral("mp4"), QStringLiteral("webm"), QStringLiteral("mov"), QStringLiteral("m4v"),
+        QStringLiteral("mkv"), QStringLiteral("ogv"), QStringLiteral("avi")};
+    if (images.contains(extension))
+        return QStringLiteral("image");
+    if (videos.contains(extension))
+        return QStringLiteral("video");
+    return {};
+}
+
+QVariantList noteMedia(const QList<QStringList> &tags, const QString &content) {
+    QVariantList result;
+    QHash<QString, int> indexByUrl;
+    const auto addMedia = [&](const QString &rawUrl, const QString &mime, const QString &alt,
+                              const QString &dim) {
+        QUrl url;
+        if (!isHttpUrl(rawUrl, &url))
+            return;
+        const QString kind = mediaKindFor(url, mime);
+        if (kind.isEmpty())
+            return;
+        const QString key = url.toString();
+        const auto existing = indexByUrl.constFind(key);
+        if (existing != indexByUrl.constEnd()) {
+            QVariantMap map = result.at(existing.value()).toMap();
+            if (!mime.isEmpty() && !map.contains(QStringLiteral("mime")))
+                map.insert(QStringLiteral("mime"), mime);
+            if (!alt.isEmpty() && !map.contains(QStringLiteral("alt")))
+                map.insert(QStringLiteral("alt"), alt);
+            if (!dim.isEmpty() && !map.contains(QStringLiteral("dim")))
+                map.insert(QStringLiteral("dim"), dim);
+            result[existing.value()] = map;
+            return;
+        }
+        if (result.size() >= kMaxMediaPerNote)
+            return;
+        QVariantMap map;
+        map.insert(QStringLiteral("url"), key);
+        map.insert(QStringLiteral("kind"), kind);
+        if (!mime.isEmpty())
+            map.insert(QStringLiteral("mime"), mime);
+        if (!alt.isEmpty())
+            map.insert(QStringLiteral("alt"), alt);
+        if (!dim.isEmpty())
+            map.insert(QStringLiteral("dim"), dim);
+        indexByUrl.insert(key, result.size());
+        result.append(map);
+    };
+
+    for (const QStringList &tag : tags) {
+        if (tag.size() < 3 || tag.first() != QLatin1String("imeta"))
+            continue;
+        QHash<QString, QString> fields;
+        for (int i = 1; i < tag.size(); ++i) {
+            const QString entry = tag.at(i);
+            const qsizetype space = entry.indexOf(QLatin1Char(' '));
+            if (space <= 0)
+                continue;
+            fields.insert(entry.left(space), entry.mid(space + 1).trimmed());
+        }
+        if (!fields.contains(QStringLiteral("url")) || fields.size() < 2)
+            continue;
+        addMedia(fields.value(QStringLiteral("url")), fields.value(QStringLiteral("m")),
+                 fields.value(QStringLiteral("alt")), fields.value(QStringLiteral("dim")));
+    }
+    for (const QString &url : extractHttpUrls(content))
+        addMedia(url, {}, {}, {});
+    return result;
+}
+
+bool parseRumor(const QJsonObject &object, nostr::Event *rumor) {
+    if (!object.value(QStringLiteral("pubkey")).isString()
+        || !nostr::isValidPubkey(object.value(QStringLiteral("pubkey")).toString()))
+        return false;
+    if (!object.value(QStringLiteral("created_at")).isDouble() || !object.value(QStringLiteral("kind")).isDouble()
+        || !object.value(QStringLiteral("content")).isString()
+        || !object.value(QStringLiteral("tags")).isArray())
+        return false;
+    const qint64 createdAt = static_cast<qint64>(object.value(QStringLiteral("created_at")).toDouble());
+    if (createdAt < 0)
+        return false;
+    rumor->pubkey = object.value(QStringLiteral("pubkey")).toString().toLower();
+    rumor->createdAt = createdAt;
+    rumor->kind = object.value(QStringLiteral("kind")).toInt();
+    rumor->content = object.value(QStringLiteral("content")).toString();
+    rumor->tags = tagsFromJson(object.value(QStringLiteral("tags")));
+    rumor->id = object.value(QStringLiteral("id")).toString().toLower();
+    if (!nostr::isValidEventId(rumor->id))
+        rumor->id = rumor->computeId();
+    rumor->sig.clear();
+    return true;
 }
 
 } // namespace
@@ -245,6 +466,7 @@ void Backend::loadState() {
         }
     }
     loadContactsFor(m_pubkey);
+    rebuildFeed();
 }
 
 void Backend::saveStateNow() {
@@ -459,6 +681,8 @@ void Backend::logout() {
     m_pool.unsubscribeAll();
     m_feedSubId.clear();
     m_identitySubId.clear();
+    m_privateSubId.clear();
+    m_sentDmSubId.clear();
     m_metaSubId.clear();
     scheduleStateSave();
     setFlash(Flash::LoggedOut);
@@ -514,10 +738,30 @@ void Backend::subscribeIdentity() {
     filter.insert(QStringLiteral("kinds"), QJsonArray{kContactsKind, kProfileKind});
     filter.insert(QStringLiteral("limit"), kContactFetchLimit);
     replaceSubscription(m_identitySubId, QStringLiteral("identity-%1").arg(m_subSerial), filter);
-    if (!readOnly())
+    if (!readOnly()) {
+        QJsonObject received;
+        received.insert(QStringLiteral("kinds"), QJsonArray{kEncryptedDmKind, kGiftWrapKind});
+        received.insert(QStringLiteral("#p"), QJsonArray{m_pubkey});
+        received.insert(QStringLiteral("limit"), kPrivateFeedLimit);
+        replaceSubscription(m_privateSubId, QStringLiteral("private-%1").arg(++m_subSerial), received);
+
+        QJsonObject sent;
+        sent.insert(QStringLiteral("authors"), QJsonArray{m_pubkey});
+        sent.insert(QStringLiteral("kinds"), QJsonArray{kEncryptedDmKind});
+        sent.insert(QStringLiteral("limit"), kSentDmLimit);
+        replaceSubscription(m_sentDmSubId, QStringLiteral("sent-dm-%1").arg(++m_subSerial), sent);
         subscribePublic();
-    else
+    } else {
+        const auto drop = [this](QString &slot) {
+            if (!slot.isEmpty()) {
+                m_pool.unsubscribe(slot);
+                slot.clear();
+            }
+        };
+        drop(m_privateSubId);
+        drop(m_sentDmSubId);
         setLoading(false);
+    }
 }
 
 void Backend::subscribePublic() {
@@ -594,6 +838,8 @@ void Backend::handleEventObject(const QJsonObject &object) {
         ingestContactList(event);
     else if (event.kind == kNoteKind)
         ingestNote(event);
+    else if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind)
+        ingestPrivateEvent(event);
 }
 
 void Backend::ingestProfile(const nostr::Event &event) {
@@ -652,7 +898,150 @@ void Backend::ingestNote(const nostr::Event &event) {
     }
 }
 
+void Backend::ingestPrivateEvent(const nostr::Event &event) {
+    if (m_events.contains(event.id))
+        return;
+    const PrivateNote privateNote = decryptPrivateNote(event);
+    if (!privateNote.involved)
+        return;
+    m_events.insert(event.id, event);
+    if (m_events.size() > kMaxEvents)
+        pruneEvents();
+    if (includeInFeed(event)) {
+        rebuildFeed();
+        scheduleMetadataRequest();
+        scheduleStateSave();
+    }
+}
+
+Backend::PrivateNote Backend::decryptPrivateNote(const nostr::Event &event) const {
+    PrivateNote result;
+    if (m_pubkey.isEmpty())
+        return result;
+
+    if (event.kind == kEncryptedDmKind) {
+        bool involved = event.pubkey == m_pubkey;
+        for (const QStringList &tag : event.tags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p")
+                && tag.at(1).toLower() == m_pubkey) {
+                involved = true;
+                break;
+            }
+        }
+        if (!involved)
+            return result;
+        result.involved = true;
+        result.kind = event.kind;
+        result.sender = event.pubkey;
+        result.createdAt = event.createdAt;
+        result.tags = event.tags;
+        if (m_secret.isEmpty()) {
+            result.locked = true;
+            return result;
+        }
+        QString peer;
+        QString firstPeer;
+        if (event.pubkey == m_pubkey) {
+            for (const QStringList &tag : event.tags) {
+                if (tag.size() < 2 || tag.first() != QLatin1String("p"))
+                    continue;
+                const QString candidate = tag.at(1).toLower();
+                if (!nostr::isValidPubkey(candidate))
+                    continue;
+                if (firstPeer.isEmpty())
+                    firstPeer = candidate;
+                if (candidate != m_pubkey) {
+                    peer = candidate;
+                    break;
+                }
+            }
+            if (peer.isEmpty())
+                peer = firstPeer;
+        } else {
+            peer = event.pubkey;
+        }
+        if (!nostr::isValidPubkey(peer)) {
+            result.locked = true;
+            return result;
+        }
+        QString plain;
+        if (nostr::nip04Decrypt(event.content, m_secret, nostr::hexToBytes(peer), &plain))
+            result.content = plain;
+        else
+            result.locked = true;
+        return result;
+    }
+
+    if (event.kind == kGiftWrapKind) {
+        bool addressed = false;
+        for (const QStringList &tag : event.tags) {
+            if (tag.size() >= 2 && tag.first() == QLatin1String("p")
+                && tag.at(1).toLower() == m_pubkey) {
+                addressed = true;
+                break;
+            }
+        }
+        if (!addressed)
+            return result;
+        result.involved = true;
+        result.kind = event.kind;
+        result.createdAt = event.createdAt;
+        if (m_secret.isEmpty()) {
+            result.locked = true;
+            return result;
+        }
+        QString sealJson;
+        if (!nostr::nip44Decrypt(event.content, m_secret, nostr::hexToBytes(event.pubkey), &sealJson)) {
+            result.locked = true;
+            return result;
+        }
+        QJsonParseError parseError;
+        const QJsonDocument sealDocument = QJsonDocument::fromJson(sealJson.toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !sealDocument.isObject()) {
+            result.locked = true;
+            return result;
+        }
+        bool ok = false;
+        const nostr::Event seal = nostr::Event::fromJson(sealDocument.object(), &ok);
+        if (!ok || seal.kind != kSealKind || !seal.verifyId() || !seal.verifySignature()) {
+            result.locked = true;
+            return result;
+        }
+        QString rumorJson;
+        if (!nostr::nip44Decrypt(seal.content, m_secret, nostr::hexToBytes(seal.pubkey), &rumorJson)) {
+            result.locked = true;
+            return result;
+        }
+        const QJsonDocument rumorDocument = QJsonDocument::fromJson(rumorJson.toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !rumorDocument.isObject()) {
+            result.locked = true;
+            return result;
+        }
+        nostr::Event rumor;
+        if (!parseRumor(rumorDocument.object(), &rumor) || rumor.pubkey != seal.pubkey
+            || (rumor.kind != kPrivateChatKind && rumor.kind != kPrivateFileKind
+                && rumor.kind != kNoteKind)) {
+            result.locked = true;
+            return result;
+        }
+        result.content = rumor.content;
+        result.sender = rumor.pubkey;
+        result.kind = rumor.kind;
+        result.createdAt = rumor.createdAt > 0 ? rumor.createdAt : event.createdAt;
+        result.tags = rumor.tags;
+        result.locked = false;
+        return result;
+    }
+
+    return result;
+}
+
 bool Backend::includeInFeed(const nostr::Event &event) const {
+    if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
+        if (m_publicMode || m_pubkey.isEmpty())
+            return false;
+        return decryptPrivateNote(event).involved;
+    }
     if (event.kind != kNoteKind)
         return false;
     if (m_publicMode || m_follows.isEmpty())
@@ -700,17 +1089,56 @@ QString Backend::shortNpubFor(const QString &pubkey) const {
 
 QVariantMap Backend::noteToMap(const nostr::Event &event) const {
     QVariantMap map;
+    if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
+        const PrivateNote privateNote = decryptPrivateNote(event);
+        const QString sender = !privateNote.sender.isEmpty()
+                                   ? privateNote.sender
+                                   : event.kind == kEncryptedDmKind ? event.pubkey : QString();
+        const QString name = sender.isEmpty() ? QString() : profileName(sender);
+        const QString display = !name.isEmpty()
+                                   ? name
+                                   : !sender.isEmpty()
+                                         ? shortNpubFor(sender)
+                                         : tr("Encrypted message");
+        const QString content = privateNote.locked ? tr("Couldn't decrypt this message.")
+                                                   : privateNote.content;
+        map.insert(QStringLiteral("id"), event.id);
+        map.insert(QStringLiteral("pubkey"), sender);
+        map.insert(QStringLiteral("createdAt"),
+                   static_cast<double>(privateNote.createdAt > 0 ? privateNote.createdAt : event.createdAt));
+        map.insert(QStringLiteral("content"), content);
+        map.insert(QStringLiteral("richContent"),
+                   privateNote.locked ? escapeHtmlWithBreaks(content) : styledNoteContent(content));
+        map.insert(QStringLiteral("media"),
+                   privateNote.locked ? QVariantList{} : noteMedia(privateNote.tags, content));
+        map.insert(QStringLiteral("links"), privateNote.locked ? QStringList{} : extractHttpUrls(content));
+        map.insert(QStringLiteral("author"), display);
+        map.insert(QStringLiteral("initial"), initialFor(display));
+        map.insert(QStringLiteral("avatar"), sender.isEmpty() ? QString() : m_profiles.value(sender).picture);
+        map.insert(QStringLiteral("followed"), !sender.isEmpty() && m_follows.contains(sender));
+        map.insert(QStringLiteral("own"), sender == m_pubkey);
+        map.insert(QStringLiteral("replyTo"), QStringList{});
+        map.insert(QStringLiteral("encrypted"), true);
+        map.insert(QStringLiteral("locked"), privateNote.locked);
+        return map;
+    }
+
     const QString name = profileName(event.pubkey);
     const QString display = name.isEmpty() ? shortNpubFor(event.pubkey) : name;
     map.insert(QStringLiteral("id"), event.id);
     map.insert(QStringLiteral("pubkey"), event.pubkey);
     map.insert(QStringLiteral("createdAt"), static_cast<double>(event.createdAt));
     map.insert(QStringLiteral("content"), event.content);
+    map.insert(QStringLiteral("richContent"), styledNoteContent(event.content));
+    map.insert(QStringLiteral("media"), noteMedia(event.tags, event.content));
+    map.insert(QStringLiteral("links"), extractHttpUrls(event.content));
     map.insert(QStringLiteral("author"), display);
     map.insert(QStringLiteral("initial"), initialFor(display));
     map.insert(QStringLiteral("avatar"), m_profiles.value(event.pubkey).picture);
     map.insert(QStringLiteral("followed"), m_follows.contains(event.pubkey));
     map.insert(QStringLiteral("own"), event.pubkey == m_pubkey);
+    map.insert(QStringLiteral("encrypted"), false);
+    map.insert(QStringLiteral("locked"), false);
     QStringList replyTo;
     for (const QStringList &tag : event.tags) {
         if (tag.size() >= 2 && tag.first() == QLatin1String("e"))
@@ -722,22 +1150,37 @@ QVariantMap Backend::noteToMap(const nostr::Event &event) const {
 
 void Backend::rebuildFeed() {
     const QString previousId = selectedNote().value(QStringLiteral("id")).toString();
-    QList<nostr::Event> visible;
+    struct VisibleNote {
+        nostr::Event event;
+        qint64 order = 0;
+    };
+    QList<VisibleNote> visible;
     for (const nostr::Event &event : std::as_const(m_events)) {
-        if (includeInFeed(event))
-            visible.append(event);
+        qint64 order = event.createdAt;
+        if (event.kind == kEncryptedDmKind || event.kind == kGiftWrapKind) {
+            if (m_publicMode || m_pubkey.isEmpty())
+                continue;
+            const PrivateNote privateNote = decryptPrivateNote(event);
+            if (!privateNote.involved)
+                continue;
+            if (privateNote.createdAt > 0)
+                order = privateNote.createdAt;
+        } else if (!includeInFeed(event)) {
+            continue;
+        }
+        visible.append(VisibleNote{event, order});
     }
-    std::sort(visible.begin(), visible.end(), [](const nostr::Event &a, const nostr::Event &b) {
-        if (a.createdAt != b.createdAt)
-            return a.createdAt > b.createdAt;
-        return a.id < b.id;
+    std::sort(visible.begin(), visible.end(), [](const VisibleNote &a, const VisibleNote &b) {
+        if (a.order != b.order)
+            return a.order > b.order;
+        return a.event.id < b.event.id;
     });
     if (visible.size() > 300)
         visible.resize(300);
     QVariantList notes;
     notes.reserve(visible.size());
-    for (const nostr::Event &event : visible)
-        notes.append(noteToMap(event));
+    for (const VisibleNote &entry : visible)
+        notes.append(noteToMap(entry.event));
     const int oldSelected = m_selected;
     m_notes = notes;
     int nextSelected = -1;
@@ -1149,6 +1592,16 @@ void Backend::copyText(const QString &text) {
         return;
     QGuiApplication::clipboard()->setText(text);
     setFlash(Flash::Copied);
+}
+
+void Backend::openUrl(const QString &url) {
+    QUrl parsed;
+    if (!isHttpUrl(url, &parsed)) {
+        setError(tr("Only http and https links can be opened."));
+        return;
+    }
+    if (!QDesktopServices::openUrl(parsed))
+        setError(tr("Couldn't open the link."));
 }
 
 QString Backend::npubFor(const QString &pubkey) const {

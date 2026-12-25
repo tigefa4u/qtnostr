@@ -549,6 +549,246 @@ private slots:
         QCOMPARE(secret.data, seckey);
     }
 
+    void encryptionRoundTripsAndRejectsTampering() {
+        using namespace nostr;
+        bool ok = false;
+        const QByteArray sec1 = hexToBytes(
+            "0000000000000000000000000000000000000000000000000000000000000001", &ok);
+        QVERIFY(ok);
+        const QByteArray sec2 = hexToBytes(
+            "0000000000000000000000000000000000000000000000000000000000000002", &ok);
+        QVERIFY(ok);
+        const QByteArray sec3 = hexToBytes(
+            "0000000000000000000000000000000000000000000000000000000000000003", &ok);
+        QVERIFY(ok);
+        QByteArray pub1, pub2, pub3;
+        QVERIFY(derivePubkey(sec1, &pub1));
+        QVERIFY(derivePubkey(sec2, &pub2));
+        QVERIFY(derivePubkey(sec3, &pub3));
+
+        QByteArray shared12, shared21;
+        QVERIFY(ecdhSharedX(sec1, pub2, &shared12));
+        QVERIFY(ecdhSharedX(sec2, pub1, &shared21));
+        QCOMPARE(shared12.size(), 32);
+        QCOMPARE(shared12, shared21);
+
+        // Official NIP-44 v2 example vector.
+        const QByteArray nonce = hexToBytes(
+            "0000000000000000000000000000000000000000000000000000000000000001", &ok);
+        QVERIFY(ok);
+        QString payload;
+        QVERIFY(nip44Encrypt(QStringLiteral("a"), sec1, pub2, &payload, nonce));
+        QCOMPARE(payload, QStringLiteral(
+            "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABee0G5VSK0/9YypIObAtDKfYEAjD35uVkHyB0F4DwrcNaCXlCWZKaArsGrY6M9wnuTMxWfp1RTN9Xga8no+kF5Vsb"));
+        QString plain;
+        QVERIFY(nip44Decrypt(payload, sec2, pub1, &plain));
+        QCOMPARE(plain, QStringLiteral("a"));
+
+        // A different identity and any changed byte must fail.
+        QVERIFY(!nip44Decrypt(payload, sec3, pub1, &plain));
+        QString tampered = payload;
+        const qsizetype middle = tampered.size() / 2;
+        tampered[middle] = tampered[middle] == QLatin1Char('A') ? QLatin1Char('B') : QLatin1Char('A');
+        QVERIFY(!nip44Decrypt(tampered, sec2, pub1, &plain));
+        QVERIFY(!nip44Decrypt(QStringLiteral("#") + payload, sec2, pub1, &plain));
+        QVERIFY(!nip44Decrypt(payload.left(payload.size() - 4), sec2, pub1, &plain));
+        QVERIFY(!nip44Decrypt(QStringLiteral("not base64"), sec2, pub1, &plain));
+
+        // The extended 6-byte length prefix covers plaintexts over 65535 bytes.
+        const QString longText(65536, QLatin1Char('a'));
+        QVERIFY(nip44Encrypt(longText, sec1, pub2, &payload));
+        QVERIFY(nip44Decrypt(payload, sec2, pub1, &plain));
+        QCOMPARE(plain.size(), 65536);
+        QVERIFY(plain == longText);
+
+        // NIP-04 uses AES-256-CBC with the raw shared x coordinate as key.
+        QString dm;
+        QVERIFY(nip04Encrypt(QStringLiteral("meet at noon"), sec1, pub2, &dm));
+        QVERIFY(dm.contains(QStringLiteral("?iv=")));
+        QVERIFY(nip04Decrypt(dm, sec2, pub1, &plain));
+        QCOMPARE(plain, QStringLiteral("meet at noon"));
+        QVERIFY(!nip04Decrypt(dm, sec3, pub1, &plain));
+        QVERIFY(!nip04Decrypt(QStringLiteral("AAAA?iv=AAAA"), sec2, pub1, &plain));
+        QVERIFY(!nip04Decrypt(QStringLiteral("no iv here"), sec2, pub1, &plain));
+    }
+
+    void notesExtractSafeLinksAndMedia() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const Event note = Event::createSigned(
+            1,
+            QStringLiteral("Look <script>alert(1)</script> at https://example.com/page).\n"
+                           "Image https://example.com/cat.png and clip "
+                           "https://example.com/demo.mp4?x=1, plus http://example.org/a.jpg."),
+            {{QStringLiteral("imeta"), QStringLiteral("url https://example.com/alt.webp"),
+              QStringLiteral("m image/webp"), QStringLiteral("alt A cat")}},
+            keyOf('\x21'), 1000);
+        backend.ingestEvent(note.toJson());
+        QCOMPARE(backend.noteCount(), 1);
+        const QVariantMap map = backend.selectedNote();
+        QCOMPARE(map.value(QStringLiteral("content")).toString(), note.content);
+        const QString rich = map.value(QStringLiteral("richContent")).toString();
+        QVERIFY(!rich.contains(QStringLiteral("<script>")));
+        QVERIFY(rich.contains(QStringLiteral("&lt;script&gt;alert(1)&lt;/script&gt;")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"https://example.com/page\">https://example.com/page</a>).")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"https://example.com/cat.png\">")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"https://example.com/demo.mp4?x=1\">")));
+
+        const QStringList links = map.value(QStringLiteral("links")).toStringList();
+        QVERIFY(links.contains(QStringLiteral("https://example.com/page")));
+        QVERIFY(links.contains(QStringLiteral("https://example.com/cat.png")));
+        QVERIFY(links.contains(QStringLiteral("https://example.com/demo.mp4?x=1")));
+        QVERIFY(links.contains(QStringLiteral("http://example.org/a.jpg")));
+        QVERIFY(!links.contains(QStringLiteral("https://example.com/page).")));
+
+        const QVariantList media = map.value(QStringLiteral("media")).toList();
+        QCOMPARE(media.size(), 4);
+        QHash<QString, QVariantMap> byUrl;
+        for (const QVariant &entry : media)
+            byUrl.insert(entry.toMap().value(QStringLiteral("url")).toString(), entry.toMap());
+        QCOMPARE(byUrl.value(QStringLiteral("https://example.com/cat.png")).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("image"));
+        QCOMPARE(byUrl.value(QStringLiteral("https://example.com/demo.mp4?x=1")).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("video"));
+        QCOMPARE(byUrl.value(QStringLiteral("http://example.org/a.jpg")).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("image"));
+        QCOMPARE(byUrl.value(QStringLiteral("https://example.com/alt.webp")).value(QStringLiteral("alt")).toString(),
+                 QStringLiteral("A cat"));
+        QCOMPARE(byUrl.value(QStringLiteral("https://example.com/alt.webp")).value(QStringLiteral("mime")).toString(),
+                 QStringLiteral("image/webp"));
+
+        // Other schemes are never turned into links or media.
+        const Event unsafe = Event::createSigned(
+            1, QStringLiteral("javascript:alert(1) ftp://example.com/x.png"), {}, keyOf('\x21'), 2000);
+        backend.ingestEvent(unsafe.toJson());
+        const QVariantMap unsafeMap = backend.notes().first().toMap();
+        QVERIFY(!unsafeMap.value(QStringLiteral("richContent")).toString().contains(QStringLiteral("<a ")));
+        QVERIFY(unsafeMap.value(QStringLiteral("media")).toList().isEmpty());
+        backend.clearError();
+        backend.openUrl(QStringLiteral("javascript:alert(2)"));
+        QVERIFY(!backend.error().isEmpty());
+    }
+
+    void privateNotesDecryptForTheirIdentityOnly() {
+        using namespace nostr;
+        QTemporaryDir bobDir, aliceDir, carolDir;
+        const QByteArray alice = keyOf('\x21'), bob = keyOf('\x32'), carol = keyOf('\x43');
+        const QByteArray alicePub = hexToBytes(pubkeyOf(alice));
+        const QByteArray bobPub = hexToBytes(pubkeyOf(bob));
+
+        Backend bobBackend(bobDir.path() + "/config", bobDir.path() + "/state");
+        QVERIFY(bobBackend.importIdentity(encodeNsec(bob)));
+        bobBackend.ingestEvent(profileEvent(alice, "Alice", 1000));
+
+        QString dmCipher;
+        QVERIFY(nip04Encrypt(QStringLiteral("meet at noon"), alice, bobPub, &dmCipher));
+        const Event dm = Event::createSigned(
+            4, dmCipher, {{QStringLiteral("p"), pubkeyOf(bob)}}, alice, 2000);
+        bobBackend.ingestEvent(dm.toJson());
+        QCOMPARE(bobBackend.noteCount(), 1);
+        QVariantMap note = bobBackend.selectedNote();
+        QCOMPARE(note.value(QStringLiteral("content")).toString(), QStringLiteral("meet at noon"));
+        QCOMPARE(note.value(QStringLiteral("author")).toString(), QStringLiteral("Alice"));
+        QCOMPARE(note.value(QStringLiteral("pubkey")).toString(), pubkeyOf(alice));
+        QCOMPARE(note.value(QStringLiteral("encrypted")).toBool(), true);
+        QCOMPARE(note.value(QStringLiteral("locked")).toBool(), false);
+
+        // A malformed encrypted message is still shown, locked rather than leaking anything.
+        const Event malformed = Event::createSigned(
+            4, QStringLiteral("not a valid payload"), {{QStringLiteral("p"), pubkeyOf(bob)}}, alice, 3000);
+        bobBackend.ingestEvent(malformed.toJson());
+        QCOMPARE(bobBackend.noteCount(), 2);
+        const QVariantMap lockedNote = bobBackend.notes().first().toMap();
+        QVERIFY(lockedNote.value(QStringLiteral("locked")).toBool());
+        QVERIFY(lockedNote.value(QStringLiteral("content")).toString()
+                != QStringLiteral("meet at noon"));
+
+        // NIP-17 / NIP-59: a rumor inside a signed seal inside a gift wrap.
+        QJsonObject rumor;
+        rumor.insert(QStringLiteral("pubkey"), pubkeyOf(alice));
+        rumor.insert(QStringLiteral("created_at"), 4000);
+        rumor.insert(QStringLiteral("kind"), 14);
+        rumor.insert(QStringLiteral("tags"), QJsonArray{QJsonArray{QStringLiteral("p"), pubkeyOf(bob)}});
+        rumor.insert(QStringLiteral("content"),
+                     QStringLiteral("gift wrapped hello https://example.com/pic.png"));
+        QString sealCipher;
+        QVERIFY(nip44Encrypt(QString::fromUtf8(QJsonDocument(rumor).toJson(QJsonDocument::Compact)),
+                             alice, bobPub, &sealCipher));
+        const Event seal = Event::createSigned(13, sealCipher, {}, alice, 4100);
+        const QByteArray ephemeral = keyOf('\x55');
+        QByteArray ephemeralPub;
+        QVERIFY(derivePubkey(ephemeral, &ephemeralPub));
+        QString wrapCipher;
+        QVERIFY(nip44Encrypt(QString::fromUtf8(QJsonDocument(seal.toJson()).toJson(QJsonDocument::Compact)),
+                             ephemeral, bobPub, &wrapCipher));
+        const Event wrapper = Event::createSigned(
+            1059, wrapCipher, {{QStringLiteral("p"), pubkeyOf(bob)}}, ephemeral, 4200);
+        bobBackend.ingestEvent(wrapper.toJson());
+        QCOMPARE(bobBackend.noteCount(), 3);
+        note = bobBackend.notes().first().toMap();
+        QCOMPARE(note.value(QStringLiteral("content")).toString(),
+                 QStringLiteral("gift wrapped hello https://example.com/pic.png"));
+        QCOMPARE(note.value(QStringLiteral("author")).toString(), QStringLiteral("Alice"));
+        QCOMPARE(note.value(QStringLiteral("pubkey")).toString(), pubkeyOf(alice));
+        QCOMPARE(note.value(QStringLiteral("createdAt")).toLongLong(), 4000);
+        QCOMPARE(note.value(QStringLiteral("encrypted")).toBool(), true);
+        QCOMPARE(note.value(QStringLiteral("locked")).toBool(), false);
+        const QVariantList media = note.value(QStringLiteral("media")).toList();
+        QCOMPARE(media.size(), 1);
+        QCOMPARE(media.first().toMap().value(QStringLiteral("url")).toString(),
+                 QStringLiteral("https://example.com/pic.png"));
+        QVERIFY(note.value(QStringLiteral("richContent")).toString().contains(
+            QStringLiteral("<a href=\"https://example.com/pic.png\">")));
+
+        // A gift wrap that cannot be decrypted stays locked under a neutral author.
+        const Event badWrap = Event::createSigned(
+            1059, QStringLiteral("not a nip44 payload"),
+            {{QStringLiteral("p"), pubkeyOf(bob)}}, ephemeral, 4300);
+        bobBackend.ingestEvent(badWrap.toJson());
+        QCOMPARE(bobBackend.noteCount(), 4);
+        const QVariantMap lockedWrap = bobBackend.notes().first().toMap();
+        QVERIFY(lockedWrap.value(QStringLiteral("locked")).toBool());
+        QCOMPARE(lockedWrap.value(QStringLiteral("author")).toString(),
+                 QStringLiteral("Encrypted message"));
+        QCOMPARE(lockedWrap.value(QStringLiteral("pubkey")).toString(), QString());
+
+        // The ciphertext is what gets cached, never the decrypted words.
+        bobBackend.flushState();
+        QFile cache(bobDir.path() + "/state/cache.json");
+        QVERIFY(cache.open(QIODevice::ReadOnly));
+        const QByteArray cached = cache.readAll();
+        QVERIFY(!cached.contains("meet at noon"));
+        QVERIFY(!cached.contains("gift wrapped hello"));
+        QVERIFY(cached.contains(dmCipher.toUtf8()));
+
+        // Reloading the encrypted cache decrypts for presentation again.
+        Backend bobReloaded(bobDir.path() + "/config", bobDir.path() + "/state");
+        QVERIFY(bobReloaded.hasIdentity());
+        QCOMPARE(bobReloaded.noteCount(), 4);
+        QVERIFY(bobReloaded.selectedNote().value(QStringLiteral("locked")).toBool());
+        QCOMPARE(bobReloaded.notes().at(1).toMap().value(QStringLiteral("content")).toString(),
+                 QStringLiteral("gift wrapped hello https://example.com/pic.png"));
+
+        // The sender sees their own sent message, but not the gift wrap addressed to Bob.
+        Backend aliceBackend(aliceDir.path() + "/config", aliceDir.path() + "/state");
+        QVERIFY(aliceBackend.importIdentity(encodeNsec(alice)));
+        aliceBackend.ingestEvent(dm.toJson());
+        QCOMPARE(aliceBackend.noteCount(), 1);
+        QCOMPARE(aliceBackend.selectedNote().value(QStringLiteral("content")).toString(),
+                 QStringLiteral("meet at noon"));
+        QCOMPARE(aliceBackend.selectedNote().value(QStringLiteral("own")).toBool(), true);
+        aliceBackend.ingestEvent(wrapper.toJson());
+        QCOMPARE(aliceBackend.noteCount(), 1);
+
+        // A third identity sees neither.
+        Backend carolBackend(carolDir.path() + "/config", carolDir.path() + "/state");
+        QVERIFY(carolBackend.importIdentity(encodeNsec(carol)));
+        carolBackend.ingestEvent(dm.toJson());
+        carolBackend.ingestEvent(wrapper.toJson());
+        QCOMPARE(carolBackend.noteCount(), 0);
+    }
+
     void eventsSignAndVerify() {
         using namespace nostr;
         bool ok = false;
@@ -1176,6 +1416,79 @@ private slots:
         QVERIFY(ok);
         QVERIFY(event.verifyId());
         QVERIFY(event.verifySignature());
+    }
+
+    void windowRendersSafeLinksMediaAndEncryptedNotes() {
+        using namespace nostr;
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("config"));
+        QVERIFY(write(dir.path() + "/config/config.json", R"({"relays":[]})"));
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(dir.path() + "/config", dir.path() + "/state");
+        const QByteArray me = keyOf('\x10'), alice = keyOf('\x21');
+        QVERIFY(backend.importIdentity(encodeNsec(me)));
+        backend.ingestEvent(profileEvent(alice, "Alice", 1000));
+        const Event mediaNote = Event::createSigned(
+            1,
+            QStringLiteral("Look <b>script</b> https://example.com/page\n"
+                           "http://127.0.0.1:9/cat.png\nhttp://127.0.0.1:9/clip.mp4"),
+            {}, alice, 2000);
+        backend.ingestEvent(mediaNote.toJson());
+
+        QString cipher;
+        QVERIFY(nip04Encrypt(QStringLiteral("Meet at noon"), alice, hexToBytes(pubkeyOf(me)), &cipher));
+        const Event dm = Event::createSigned(
+            4, cipher, {{QStringLiteral("p"), pubkeyOf(me)}}, alice, 3000);
+        backend.ingestEvent(dm.toJson());
+        QCOMPARE(backend.noteCount(), 2);
+        backend.selectIndex(0);
+        QCOMPARE(backend.selectedNote().value(QStringLiteral("content")).toString(),
+                 QStringLiteral("Meet at noon"));
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("demo", false);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *body = item(window->contentItem(), "noteBody");
+        auto *bodyText = item(window->contentItem(), "noteBodyText");
+        QVERIFY(body);
+        QVERIFY(bodyText);
+        QTRY_COMPARE(bodyText->property("text").toString(), QStringLiteral("Meet at noon"));
+        QCOMPARE(window->property("selected").toMap().value(QStringLiteral("encrypted")).toBool(), true);
+
+        backend.selectIndex(1);
+        QTRY_VERIFY(bodyText->property("text").toString().contains(
+            QStringLiteral("<a href=\"https://example.com/page\">")));
+        const QString rich = bodyText->property("text").toString();
+        QVERIFY(!rich.contains(QStringLiteral("<b>script</b>")));
+        QVERIFY(rich.contains(QStringLiteral("&lt;b&gt;script&lt;/b&gt;")));
+        QVERIFY(rich.contains(QStringLiteral("<a href=\"http://127.0.0.1:9/cat.png\">")));
+
+        // Video players stay inactive until a preview is played.
+        auto *videoLoader = item(window->contentItem(), "videoLoader");
+        auto *playVideo = item(window->contentItem(), "playVideoButton");
+        QVERIFY(videoLoader);
+        QVERIFY(playVideo);
+        QVERIFY(!videoLoader->property("active").toBool());
+        QMetaObject::invokeMethod(playVideo, "clicked");
+        QTRY_VERIFY(videoLoader->property("active").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
     }
 
     void windowUsesDerivedPaletteAndThemeTextScale() {

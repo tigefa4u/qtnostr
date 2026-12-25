@@ -18,6 +18,17 @@ bool signSchnorr(const QByteArray &msg32, const QByteArray &seckey, QByteArray *
                  const QByteArray &aux32 = {});
 bool verifySchnorr(const QByteArray &msg32, const QByteArray &pubkey32, const QByteArray &sig64);
 
+// NIP-04 (AES-256-CBC) and NIP-44 v2 (ChaCha20 + HMAC-SHA256) encryption.
+bool ecdhSharedX(const QByteArray &seckey, const QByteArray &pubkey32, QByteArray *sharedX);
+bool nip04Encrypt(const QString &plaintext, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *payload);
+bool nip04Decrypt(const QString &payload, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *plaintext);
+bool nip44Encrypt(const QString &plaintext, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *payload, const QByteArray &nonce = {});
+bool nip44Decrypt(const QString &payload, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *plaintext);
+
 struct Entity {
     QString hrp;
     QByteArray data;

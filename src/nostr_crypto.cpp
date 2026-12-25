@@ -1,10 +1,16 @@
 #include "nostr_crypto.h"
 
 #include <QCryptographicHash>
+#include <QMessageAuthenticationCode>
 #include <QRandomGenerator>
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
+#include <memory>
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 
 namespace nostr {
 namespace {
@@ -629,6 +635,281 @@ bool verifySchnorr(const QByteArray &msg32, const QByteArray &pubkey32, const QB
     if (rAffine.inf || (rAffine.y.w[0] & 1))
         return false;
     return equal(rAffine.x, r);
+}
+
+namespace {
+
+QByteArray hmacSha256(const QByteArray &key, const QByteArray &data) {
+    return QMessageAuthenticationCode::hash(data, key, QCryptographicHash::Sha256);
+}
+
+QByteArray chacha20(const QByteArray &key, const QByteArray &nonce, const QByteArray &data) {
+    if (key.size() != 32 || nonce.size() != 12 || data.size() > std::numeric_limits<int>::max() - 16)
+        return {};
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
+                                                                        EVP_CIPHER_CTX_free);
+    if (!ctx)
+        return {};
+    unsigned char iv[16] = {0};
+    std::memcpy(iv + 4, nonce.constData(), 12);
+    if (EVP_EncryptInit_ex(ctx.get(), EVP_chacha20(), nullptr,
+                           reinterpret_cast<const unsigned char *>(key.constData()), iv)
+        != 1)
+        return {};
+    QByteArray out(data.size() + 16, '\0');
+    int written = 0;
+    int finalWritten = 0;
+    if (EVP_EncryptUpdate(ctx.get(), reinterpret_cast<unsigned char *>(out.data()), &written,
+                          reinterpret_cast<const unsigned char *>(data.constData()), data.size())
+        != 1)
+        return {};
+    if (EVP_EncryptFinal_ex(ctx.get(), reinterpret_cast<unsigned char *>(out.data()) + written,
+                            &finalWritten)
+        != 1)
+        return {};
+    out.resize(written + finalWritten);
+    return out;
+}
+
+bool aes256Cbc(bool encrypt, const QByteArray &key, const QByteArray &iv, const QByteArray &data,
+               QByteArray *out) {
+    if (key.size() != 32 || iv.size() != 16 || data.size() > std::numeric_limits<int>::max() - 16)
+        return false;
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
+                                                                        EVP_CIPHER_CTX_free);
+    if (!ctx)
+        return false;
+    if (EVP_CipherInit_ex(ctx.get(), EVP_aes_256_cbc(), nullptr,
+                          reinterpret_cast<const unsigned char *>(key.constData()),
+                          reinterpret_cast<const unsigned char *>(iv.constData()), encrypt ? 1 : 0)
+        != 1)
+        return false;
+    QByteArray result(data.size() + 16, '\0');
+    int written = 0;
+    int finalWritten = 0;
+    if (EVP_CipherUpdate(ctx.get(), reinterpret_cast<unsigned char *>(result.data()), &written,
+                         reinterpret_cast<const unsigned char *>(data.constData()), data.size())
+        != 1)
+        return false;
+    if (EVP_CipherFinal_ex(ctx.get(), reinterpret_cast<unsigned char *>(result.data()) + written,
+                           &finalWritten)
+        != 1)
+        return false;
+    result.resize(written + finalWritten);
+    *out = result;
+    return true;
+}
+
+quint64 calcPaddedLen(quint64 len) {
+    if (len <= 32)
+        return 32;
+    quint64 nextPower = 1;
+    while (nextPower < len - 1)
+        nextPower <<= 1;
+    if (nextPower > (std::numeric_limits<quint64>::max() >> 1))
+        return 0;
+    const quint64 chunk = nextPower / 8;
+    return len <= 32 + chunk * 7 ? nextPower : nextPower * 2;
+}
+
+QByteArray nip44ConversationKey(const QByteArray &seckey, const QByteArray &pubkey32) {
+    QByteArray shared;
+    if (!ecdhSharedX(seckey, pubkey32, &shared))
+        return {};
+    return hmacSha256(QByteArrayLiteral("nip44-v2"), shared);
+}
+
+QByteArray nip44MessageKeys(const QByteArray &conversationKey, const QByteArray &nonce) {
+    if (conversationKey.size() != 32 || nonce.size() != 32)
+        return {};
+    QByteArray out;
+    QByteArray previous;
+    for (quint8 counter = 1; out.size() < 76; ++counter) {
+        previous = hmacSha256(conversationKey, previous + nonce + QByteArray(1, static_cast<char>(counter)));
+        out += previous;
+    }
+    return out.left(76);
+}
+
+bool nip44Pad(const QByteArray &plain, QByteArray *padded) {
+    const quint64 len = static_cast<quint64>(plain.size());
+    if (len == 0 || len > std::numeric_limits<quint32>::max())
+        return false;
+    const quint64 paddedLen = calcPaddedLen(len);
+    if (paddedLen == 0 || paddedLen > std::numeric_limits<quint32>::max())
+        return false;
+    QByteArray out;
+    if (len <= 0xFFFF) {
+        out.append(static_cast<char>((len >> 8) & 0xFF));
+        out.append(static_cast<char>(len & 0xFF));
+    } else {
+        out.append('\0');
+        out.append('\0');
+        out.append(static_cast<char>((len >> 24) & 0xFF));
+        out.append(static_cast<char>((len >> 16) & 0xFF));
+        out.append(static_cast<char>((len >> 8) & 0xFF));
+        out.append(static_cast<char>(len & 0xFF));
+    }
+    out += plain;
+    out += QByteArray(static_cast<qsizetype>(paddedLen - len), '\0');
+    *padded = out;
+    return true;
+}
+
+bool nip44Unpad(const QByteArray &padded, QByteArray *plain) {
+    if (padded.size() < 2)
+        return false;
+    quint64 len = 0;
+    int prefix = 0;
+    if (static_cast<unsigned char>(padded[0]) == 0 && static_cast<unsigned char>(padded[1]) == 0) {
+        if (padded.size() < 6)
+            return false;
+        prefix = 6;
+        len = (static_cast<quint64>(static_cast<unsigned char>(padded[2])) << 24)
+              | (static_cast<quint64>(static_cast<unsigned char>(padded[3])) << 16)
+              | (static_cast<quint64>(static_cast<unsigned char>(padded[4])) << 8)
+              | static_cast<quint64>(static_cast<unsigned char>(padded[5]));
+        if (len < 0x10000)
+            return false;
+    } else {
+        prefix = 2;
+        len = (static_cast<quint64>(static_cast<unsigned char>(padded[0])) << 8)
+              | static_cast<quint64>(static_cast<unsigned char>(padded[1]));
+        if (len == 0)
+            return false;
+    }
+    const quint64 paddedLen = calcPaddedLen(len);
+    if (paddedLen == 0 || static_cast<quint64>(padded.size()) != static_cast<quint64>(prefix) + paddedLen)
+        return false;
+    const int end = prefix + static_cast<int>(len);
+    for (int i = end; i < padded.size(); ++i) {
+        if (padded[i] != '\0')
+            return false;
+    }
+    *plain = padded.mid(prefix, static_cast<int>(len));
+    return true;
+}
+
+} // namespace
+
+bool ecdhSharedX(const QByteArray &seckey, const QByteArray &pubkey32, QByteArray *sharedX) {
+    if (seckey.size() != 32 || pubkey32.size() != 32)
+        return false;
+    const U256 d = fromBytes(seckey);
+    if (isZero(d) || cmp(d, N) >= 0)
+        return false;
+    Point pubPoint;
+    if (!liftX(fromBytes(pubkey32), &pubPoint))
+        return false;
+    const Affine shared = toAffine(scalarMult(d, pubPoint));
+    if (shared.inf)
+        return false;
+    *sharedX = toBytes(shared.x);
+    return true;
+}
+
+bool nip04Encrypt(const QString &plaintext, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *payload) {
+    QByteArray shared;
+    if (!ecdhSharedX(seckey, pubkey32, &shared))
+        return false;
+    const QByteArray iv = randomBytes(16);
+    QByteArray cipher;
+    if (!aes256Cbc(true, shared, iv, plaintext.toUtf8(), &cipher))
+        return false;
+    *payload = QString::fromLatin1(cipher.toBase64() + "?iv=" + iv.toBase64());
+    return true;
+}
+
+bool nip04Decrypt(const QString &payload, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *plaintext) {
+    const QString trimmed = payload.trimmed();
+    const qsizetype marker = trimmed.lastIndexOf(QStringLiteral("?iv="));
+    if (marker <= 0)
+        return false;
+    const QByteArray cipher = QByteArray::fromBase64(trimmed.left(marker).toLatin1(),
+                                                     QByteArray::AbortOnBase64DecodingErrors);
+    const QByteArray iv = QByteArray::fromBase64(trimmed.mid(marker + 4).toLatin1(),
+                                                 QByteArray::AbortOnBase64DecodingErrors);
+    if (cipher.isEmpty() || iv.size() != 16)
+        return false;
+    QByteArray shared;
+    if (!ecdhSharedX(seckey, pubkey32, &shared))
+        return false;
+    QByteArray plain;
+    if (!aes256Cbc(false, shared, iv, cipher, &plain))
+        return false;
+    *plaintext = QString::fromUtf8(plain);
+    return true;
+}
+
+bool nip44Encrypt(const QString &plaintext, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *payload, const QByteArray &nonce) {
+    const QByteArray conversationKey = nip44ConversationKey(seckey, pubkey32);
+    if (conversationKey.isEmpty())
+        return false;
+    if (!nonce.isEmpty() && nonce.size() != 32)
+        return false;
+    const QByteArray messageNonce = nonce.isEmpty() ? randomBytes(32) : nonce;
+    const QByteArray keys = nip44MessageKeys(conversationKey, messageNonce);
+    if (keys.size() != 76)
+        return false;
+    QByteArray padded;
+    if (!nip44Pad(plaintext.toUtf8(), &padded))
+        return false;
+    const QByteArray ciphertext = chacha20(keys.left(32), keys.mid(32, 12), padded);
+    if (ciphertext.size() != padded.size())
+        return false;
+    const QByteArray mac = hmacSha256(keys.mid(44, 32), messageNonce + ciphertext);
+    if (mac.size() != 32)
+        return false;
+    const QByteArray decoded = QByteArray(1, 2) + messageNonce + ciphertext + mac;
+    *payload = QString::fromLatin1(decoded.toBase64());
+    return true;
+}
+
+bool nip44Decrypt(const QString &payload, const QByteArray &seckey, const QByteArray &pubkey32,
+                  QString *plaintext) {
+    if (payload.isEmpty() || payload.startsWith(QLatin1Char('#')) || payload.size() < 132
+        || payload.size() % 4 != 0)
+        return false;
+    bool ascii = true;
+    for (const QChar ch : payload) {
+        if (ch.unicode() > 0x7F) {
+            ascii = false;
+            break;
+        }
+    }
+    if (!ascii)
+        return false;
+    const QByteArray decoded = QByteArray::fromBase64(payload.toLatin1(),
+                                                      QByteArray::AbortOnBase64DecodingErrors);
+    if (decoded.size() < 99 || static_cast<unsigned char>(decoded[0]) != 2)
+        return false;
+    const QByteArray messageNonce = decoded.mid(1, 32);
+    const QByteArray ciphertext = decoded.mid(33, decoded.size() - 65);
+    const QByteArray mac = decoded.right(32);
+    const QByteArray conversationKey = nip44ConversationKey(seckey, pubkey32);
+    if (conversationKey.isEmpty())
+        return false;
+    const QByteArray keys = nip44MessageKeys(conversationKey, messageNonce);
+    if (keys.size() != 76)
+        return false;
+    const QByteArray expected = hmacSha256(keys.mid(44, 32), messageNonce + ciphertext);
+    if (expected.size() != 32
+        || CRYPTO_memcmp(expected.constData(), mac.constData(), 32) != 0)
+        return false;
+    const QByteArray padded = chacha20(keys.left(32), keys.mid(32, 12), ciphertext);
+    if (padded.size() != ciphertext.size())
+        return false;
+    QByteArray plain;
+    if (!nip44Unpad(padded, &plain))
+        return false;
+    const QString text = QString::fromUtf8(plain);
+    if (text.toUtf8() != plain)
+        return false;
+    *plaintext = text;
+    return true;
 }
 
 QString encodeBech32(const QString &hrp, const QByteArray &data) {

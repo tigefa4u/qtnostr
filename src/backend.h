@@ -82,6 +82,7 @@ public:
     Q_INVOKABLE bool addRelay(const QString &url);
     Q_INVOKABLE void removeRelay(const QString &url);
     Q_INVOKABLE void copyText(const QString &text);
+    Q_INVOKABLE void openUrl(const QString &url);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearStatus();
     Q_INVOKABLE bool isFollowing(const QString &pubkey) const;
@@ -108,6 +109,15 @@ signals:
     void followFinished(bool ok, const QString &error);
 
 private:
+    struct PrivateNote {
+        bool involved = false;
+        bool locked = false;
+        QString content;
+        QString sender;
+        int kind = 0;
+        qint64 createdAt = 0;
+        QList<QStringList> tags;
+    };
     struct Profile {
         qint64 updatedAt = 0;
         QString name;
@@ -144,6 +154,8 @@ private:
     void ingestProfile(const nostr::Event &event);
     void ingestContactList(const nostr::Event &event);
     void ingestNote(const nostr::Event &event);
+    void ingestPrivateEvent(const nostr::Event &event);
+    PrivateNote decryptPrivateNote(const nostr::Event &event) const;
     void applyContactState(const QList<QStringList> &tags, const QString &content, qint64 createdAt);
     void rebuildFeed();
     bool includeInFeed(const nostr::Event &event) const;
@@ -191,6 +203,8 @@ private:
     QString m_error;
     QString m_feedSubId;
     QString m_identitySubId;
+    QString m_privateSubId;
+    QString m_sentDmSubId;
     QString m_metaSubId;
     int m_subSerial = 0;
     QString m_lastMetaSignature;
