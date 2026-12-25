@@ -962,6 +962,12 @@ private slots:
         QVERIFY(preview.contains(QStringLiteral("@Bob")));
         QVERIFY(preview.contains(QStringLiteral("@Carol")));
         QVERIFY(!preview.contains(QStringLiteral("npub1")));
+
+        // Clicking a profile mention opens that author's timeline in the app.
+        backend.openNostrUri(QStringLiteral("nostr:") + bobNpub);
+        QCOMPARE(backend.timelinePubkey(), bobPubkey);
+        QCOMPARE(backend.timelineAuthor(), QStringLiteral("Bob"));
+        QTRY_VERIFY(relay.sawRequestStartingWith(QStringLiteral("user-")));
     }
 
 

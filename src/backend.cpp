@@ -1948,6 +1948,11 @@ void Backend::openNostrUri(const QString &uri) {
         setError(tr("That Nostr reference isn't valid."));
         return;
     }
+    if ((mention.hrp == QLatin1String("npub") || mention.hrp == QLatin1String("nprofile"))
+        && mention.pubkey.size() == 32) {
+        viewUserTimeline(nostr::bytesToHex(mention.pubkey));
+        return;
+    }
     if ((mention.hrp == QLatin1String("note") || mention.hrp == QLatin1String("nevent"))
         && mention.eventId.size() == 32) {
         const QString id = nostr::bytesToHex(mention.eventId);
